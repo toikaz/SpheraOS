@@ -4818,7 +4818,7 @@ msg_banner  db 10
             db "  ___ ___ _                 ___  ___", 10
             db " / __| _ \ |_  ___ _ _ __ _/ _ \/ __|", 10
             db " \__ \  _/ ' \/ -_) '_/ _` | (_) \__ \", 10
-            db " |___/_| |_||_\___|_| \__,_|\___/|___/  v4.0", 10
+            db " |___/_| |_||_\___|_| \__,_|\___/|___/  v3.0", 10
             db 10
             db " Plumbum shell + PLB language. Type 'help'.", 10, 10, 0
 msg_nomount db "No FAT12 filesystem found on this drive.", 10, 0
