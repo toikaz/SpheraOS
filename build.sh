@@ -33,7 +33,7 @@ IMG=floppy.img
 ROOT_BINS="kernel setup gui"       # the kernel and GUI look for these in the root
 ROOT_PLB="autoexec"                # AUTOEXEC.PLB runs at boot, so it lives in the root
 GAME_BINS="snake doomish chess matrix"
-SYS_BINS="setcolor guimouse"       # any other asm/*.bin without a rule goes to /SYS
+SYS_BINS="setcolor guimouse wc ascii calc"       # any other asm/*.bin without a rule goes to /SYS
 
 in_list() {  # in_list NAME LIST...
     local needle=$1; shift
