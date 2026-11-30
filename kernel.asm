@@ -65,6 +65,7 @@ start:
     rep stosb
     mov byte [con_attr], 0x07
     mov [bdrive], dl
+    mov [boot_drive], dl        ; the disk the system booted from (never formatted)
     mov word [spt], 18
     mov word [heads], 2
     mov cx, MAXTASK
@@ -1208,8 +1209,17 @@ ShellBuiltin:                   ; SI=command line -> CF=1 if not a builtin
     add bx, 4
     jmp .l
 .found:
+    mov byte [gp_switch], 0
+    mov al, [bdrive]
+    mov [sb_home], al
     mov ax, [bx+2]
     call ax
+    mov al, [sb_home]           ; a "X:path" argument may have switched drives
+    cmp al, [bdrive]
+    je .keep
+    mov [bdrive], al
+    call MountDrive
+.keep:
     pop es
     clc
     ret
@@ -1406,12 +1416,144 @@ cmd_run:
 ; ------------------------------------------------------------
 DriveLetter:                    ; -> AL
     mov al, [bdrive]
+    call BiosLetter
+    ret
+
+BiosLetter:                     ; AL = BIOS drive -> AL = letter (00/01 = A/B, 80h.. = C..)
     cmp al, 0x80
-    jae .c
+    jae .h
     add al, 'A'
     ret
-.c:
-    mov al, 'C'
+.h:
+    sub al, 0x80
+    add al, 'C'
+    ret
+
+LetterToBios:                   ; AL = letter (any case) -> AL = BIOS drive, CF=1 if not a letter
+    or al, 0x20
+    cmp al, 'a'
+    jb .bad
+    cmp al, 'z'
+    ja .bad
+    cmp al, 'a'
+    je .fa
+    cmp al, 'b'
+    je .fb
+    sub al, 'c'
+    add al, 0x80
+    clc
+    ret
+.fa:
+    xor al, al
+    clc
+    ret
+.fb:
+    mov al, 1
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+DiskGeom:                       ; AL = BIOS drive -> CF=0: AX = cylinders, BX = heads, CX = sectors/track
+    push dx
+    push si
+    push di
+    push es
+    mov dl, al
+    mov ah, 0x08
+    xor di, di
+    mov es, di
+    int 0x13
+    jc .no
+    mov si, cx
+    and si, 0x3F                ; SI = sectors/track
+    mov bl, dh
+    xor bh, bh
+    inc bx                      ; BX = heads
+    mov al, cl
+    shr al, 6
+    mov ah, al                  ; high cylinder bits
+    mov al, ch
+    inc ax                      ; AX = cylinders
+    mov cx, si
+    clc
+    jmp .out
+.no:
+    stc
+.out:
+    pop es
+    pop di
+    pop si
+    pop dx
+    ret
+
+ListOneDisk:                    ; AL = BIOS drive -> prints one line if the drive exists
+    push ax
+    push bx
+    push cx
+    push dx
+    push si
+    mov [dl_bios], al
+    call DiskGeom
+    jc near .out
+    mov [dl_cyl], ax
+    mov [dl_heads], bx
+    mov [dl_spt], cx
+    mov al, [dl_bios]
+    call BiosLetter
+    call PutC
+    mov al, ':'
+    call PutC
+    mov al, ' '
+    call PutC
+    mov si, msg_dl_hd
+    cmp byte [dl_bios], 0x80
+    jae .kind
+    mov si, msg_dl_fd
+.kind:
+    call Print
+    mov ax, [dl_cyl]            ; sectors = cyl * heads * spt (fits in 32 bits)
+    mul word [dl_heads]         ; DX:AX
+    mov cx, [dl_spt]
+    call Mul32by16              ; DX:AX = sectors
+    mov cx, 2
+    call Div32by16              ; DX:AX / 2 -> KB (in DX:AX), used by PrintDec32
+    call PrintDec32
+    mov si, msg_kb
+    call Print
+    mov al, [bdrive]
+    mov [dl_cur], al            ; remember the current drive
+    mov al, [dl_bios]
+    mov [bdrive], al
+    call MountDrive
+    jc .nofs
+    mov si, msg_dl_fat
+    call Print
+    mov ax, [ncl]
+    call PrintKB
+    call PrintNL
+    jmp .restore
+.nofs:
+    mov si, msg_dl_nofs
+    call Print
+    call PrintNL
+.restore:
+    mov al, [dl_bios]
+    cmp al, [boot_drive]
+    jne .restore2
+    mov si, msg_dl_sys
+    call Print
+.restore2:
+    mov al, [dl_cur]            ; back to the drive that was current before
+    mov [bdrive], al
+    call MountDrive
+.out:
+    pop si
+    pop dx
+    pop cx
+    pop bx
+    pop ax
     ret
 
 PrintKB:                        ; AX clusters -> "N KB"
@@ -1463,7 +1605,70 @@ cmd_df:
     call PrintNL
     ret
 
-cmd_disk:
+cmd_disk:                       ; disk        -> list all disks
+                                ; disk X     -> details of disk X
+    cmp byte [si], 0
+    je .list
+    mov al, [si]
+    call LetterToBios
+    jc near .usage
+    mov [dl_pick], al
+    mov al, [bdrive]
+    mov [dl_cur], al
+    mov al, [dl_pick]
+    mov [bdrive], al
+    call MountDrive
+    jc .bad
+    call DiskDetail
+    mov al, [dl_cur]
+    mov [bdrive], al
+    call MountDrive
+    ret
+.bad:
+    mov al, [dl_cur]
+    mov [bdrive], al
+    call MountDrive
+    mov si, msg_mountfail
+    call Print
+    ret
+.usage:
+    mov si, msg_use_disk
+    call Print
+    ret
+.list:
+    call ListAllDisks
+    mov si, msg_dl_cur
+    call Print
+    call DriveLetter
+    call PutC
+    mov al, ':'
+    call PutC
+    call PrintNL
+    ret
+
+ListAllDisks:                   ; prints every disk the BIOS reports, FAT12 or not
+    mov si, msg_dl_head
+    call Print
+    mov al, 0x00
+    call ListOneDisk
+    mov al, 0x01
+    call ListOneDisk
+    mov byte [dl_i], 0x80
+.lp:
+    mov al, [dl_i]
+    call ListOneDisk
+    inc byte [dl_i]
+    cmp byte [dl_i], 0x90
+    jb .lp
+    ret
+
+cmd_disks:                      ; disks -> all disks with FAT12 status, plus a hint
+    call ListAllDisks
+    mov si, msg_dls_hint
+    call Print
+    ret
+
+DiskDetail:                     ; details of the current drive (bdrive)
     mov si, msg_drive
     call Print
     call DriveLetter
@@ -1510,16 +1715,11 @@ cmd_drive:
     cmp byte [si], 0
     je .show
     mov al, [si]
-    or al, 0x20
-    mov bl, 0
-    cmp al, 'a'
-    je .set
-    mov bl, 1
-    cmp al, 'b'
-    je .set
-    mov bl, 0x80
-    cmp al, 'c'
-    je .set
+    call LetterToBios
+    jc .usage
+    mov bl, al
+    jmp .set
+.usage:
     mov si, msg_use_drive
     call Print
     ret
@@ -1536,6 +1736,7 @@ cmd_drive:
     call Print
     ret
 .ok:
+    mov [sb_home], bl           ; the switch must survive ShellBuiltin's restore of the old drive
     pop ax
 .show:
     mov si, msg_curdrive
@@ -4740,6 +4941,7 @@ cmd_table:
     dw n_fg, cmd_fg
     dw n_df, cmd_df
     dw n_disk, cmd_disk
+    dw n_disks, cmd_disks
     dw n_drive, cmd_drive
     dw n_format, cmd_format
     dw n_fsck, cmd_fsck
@@ -4765,6 +4967,13 @@ cmd_table:
     dw n_whoami, cmd_whoami
     dw n_su, cmd_su
     dw n_logout, cmd_logout
+    dw n_head, cmd_head
+    dw n_tail, cmd_tail
+    dw n_wc, cmd_wc
+    dw n_stat, cmd_stat
+    dw n_uname, cmd_uname
+    dw n_hostname, cmd_hostname
+    dw n_id, cmd_id
     dw 0
 
 n_help      db "help", 0
@@ -4789,6 +4998,7 @@ n_killall   db "killall", 0
 n_fg        db "fg", 0
 n_df        db "df", 0
 n_disk      db "disk", 0
+n_disks     db "disks", 0
 n_drive     db "drive", 0
 n_format    db "format", 0
 n_fsck      db "fsck", 0
@@ -4798,6 +5008,13 @@ n_mem       db "mem", 0
 n_ver       db "ver", 0
 n_sysfetch  db "sysfetch", 0
 n_neofetch  db "neofetch", 0
+n_head      db "head", 0
+n_tail      db "tail", 0
+n_wc        db "wc", 0
+n_stat      db "stat", 0
+n_uname     db "uname", 0
+n_hostname  db "hostname", 0
+n_id        db "id", 0
 n_time      db "time", 0
 n_date      db "date", 0
 n_uptime    db "uptime", 0
@@ -4832,7 +5049,7 @@ msg_needarg db "Missing argument.", 10, 0
 msg_exists  db "Target already exists.", 10, 0
 msg_use_cp  db "Usage: cp SOURCE DEST", 10, 0
 msg_use_mv  db "Usage: mv OLD NEW", 10, 0
-msg_use_drive db "Usage: drive a|b|c", 10, 0
+msg_use_drive db "Usage: drive a|b|c|d|... (see 'disk')", 10, 0
 msg_dirtag  db "<DIR>", 10, 0
 msg_files   db " file(s), ", 0
 msg_bytes   db " bytes, ", 0
@@ -4853,6 +5070,22 @@ msg_d_root  db "  root dir at   : ", 0
 msg_d_data  db "  data area at  : ", 0
 msg_d_ncl   db "  clusters      : ", 0
 msg_mountfail db "Cannot mount that drive.", 10, 0
+msg_use_disk db "Usage: disk [a|b|c|d|...]", 10, 0
+msg_dl_head db "Disks found by BIOS:", 10, 0
+msg_dl_fd   db "floppy  ", 0
+msg_dl_hd   db "disk    ", 0
+msg_dl_fat  db " FAT12, clusters ", 0
+msg_dl_nofs db " NOT FORMATTED (no FAT12 filesystem)", 0
+msg_dls_hint db "Use 'format X:' to create FAT12 on a disk (erases all its data).", 10, 0
+msg_dl_cur  db "Current drive: ", 0
+msg_dl_sys  db " [system]", 0
+msg_fm_usage db "Usage: format X:   (X = drive letter, see 'disks')", 10, 0
+msg_fm_sys  db "That is the system disk. Refusing to format it.", 10, 0
+msg_fm_nodisk db "No such disk.", 10, 0
+msg_fm_confirm db "Type the drive letter again to confirm (all data will be lost): ", 0
+msg_fm_busy db "Formatting...", 10, 0
+msg_fm_ok   db "Formatted as FAT12.", 10, 0
+msg_fm_tooSmall db "Disk too small for FAT12.", 10, 0
 msg_curdrive db "Current drive: ", 0
 msg_fmt_ask db "Delete ALL files (KERNEL.BIN is kept unless 'format -all')? [y/N] ", 0
 msg_fmt_done db "Done.", 10, 0
@@ -4919,9 +5152,11 @@ msg_ed_ask  db "Unsaved changes. Save before exit? (y = save, n = discard, other
 msg_help    db "SpheraOS commands:", 10
             db " files : ls cat cp mv rm touch edit hd run   dirs: cd pwd mkdir rmdir", 10
             db " tasks : plb FILE [&]   ps   kill N   killall   fg N", 10
-            db " disk  : df disk drive a|b|c format [-all] fsck [-f] sec N", 10
+            db " disk  : df disk disks drive a|b|c format [-all] fsck [-f] sec N", 10
             db " system: mem uptime time date ver sysfetch clear echo dmesg", 10
             db " users : whoami su logout  (config: /SYS/USERS.CFG, root only)", 10
+            db " text  : head tail wc stat   info: uname hostname id", 10
+            db " ls    : -a (all)  -l (long)  -1 (one per line)", 10
             db " apps  : run /GUI.BIN (desktop)  run /GAMES/SNAKE.BIN  run /GAMES/DOOMISH.BIN", 10
             db "         reboot poweroff", 10
             db 10
@@ -4945,6 +5180,31 @@ msg_plbhelp db "Plumbum (PLB) language", 10
             db " comments: # ...      shell commands work in scripts too", 10
             db " run: plb file.plb      background: plb file.plb &", 10, 0
 
+
+msg_lsbad    db "ls: invalid option (use -a, -l, -1)", 10, 0
+msg_total    db "total ", 0
+perm_rw      db "rw-r--r--", 0
+perm_ro      db "r--r--r--", 0
+perm_dir     db "rwxr-xr-x", 0
+msg_lsowner  db " 1 root root ", 0
+msg_uname    db "SpheraOS", 0
+msg_uname_a1 db "SpheraOS ", 0
+msg_uname_a2 db " 3.0 Plumbum shell, PLB, FAT12, i386", 10, 0
+msg_id_root  db "uid=0(root) gid=0(root)", 10, 0
+msg_id_u1    db "uid=1000(", 0
+msg_id_u2    db ") gid=1000(", 0
+msg_id_end   db ")", 10, 0
+msg_st_file  db "  File: ", 0
+msg_st_type  db "  Type: ", 0
+msg_st_reg   db "regular file", 0
+msg_st_dir   db "directory", 0
+msg_st_size  db "  Size: ", 0
+msg_st_bytes db " bytes", 0
+msg_st_blocks db "  Blocks: ", 0
+msg_st_kb    db " KB", 0
+msg_st_clu   db "  Start cluster: ", 0
+msg_st_attr  db "  Attributes: ", 0
+msg_st_mod   db "  Modified: ", 0
 
 ; ============================================================
 ; Console driver (direct VRAM), kernel log (dmesg), boot log
@@ -5565,6 +5825,18 @@ GetPath:                        ; SI = path, DI = name83 buffer -> AX = parent d
     inc si
     jmp .sk0
 .t0:
+    mov byte [gp_drv], 0
+    cmp byte [si+1], ':'         ; "X:" drive prefix?
+    jne .t1
+    mov al, [si]
+    call LetterToBios
+    jc .t1
+    mov [gp_bios], al
+    mov byte [gp_drv], 1
+    add si, 2
+    call UseDrive
+    jc .drvfail
+.t1:
     mov di, pathtmp
     xor cx, cx
 .t:
@@ -5589,6 +5861,8 @@ GetPath:                        ; SI = path, DI = name83 buffer -> AX = parent d
 .have:
     mov [gp_si], si
     mov byte [gp_err], 1
+    cmp byte [gp_drv], 0
+    jne .abs                    ; a drive prefix means the path starts at that drive's root
     cmp byte [pathtmp], '/'
     je .abs
     cmp byte [pathtmp], 0x5C
@@ -5709,6 +5983,25 @@ GetPath:                        ; SI = path, DI = name83 buffer -> AX = parent d
     pop cx
     pop bx
     ret
+.drvfail:
+    mov byte [gp_err], 1
+    stc
+    pop di
+    pop dx
+    pop cx
+    pop bx
+    ret
+
+UseDrive:                       ; AL = BIOS drive -> make it current (remount) ; CF=1 if it cannot be mounted
+    cmp al, [bdrive]
+    je .same
+    mov [bdrive], al
+    mov byte [gp_switch], 1     ; ShellBuiltin restores the original drive after the command
+    call MountDrive
+    ret
+.same:
+    clc
+    ret
 
 path_fail:
     cmp byte [gp_err], 0
@@ -5789,7 +6082,55 @@ IsHidden:                       ; SI = dir entry, ls_path = its directory -> CF=
     ret
 
 ; ---- commands ------------------------------------------------
+; ---- ls: Linux-style listing ----------------------------------
+; options: -a (show . and ..), -l (long format), -1 (one name per line)
+; names are sorted, columns are filled top-to-bottom like GNU ls
+LS_A        equ 1
+LS_L        equ 2
+LS_1        equ 4
+
 cmd_ls:
+    mov byte [ls_opt], 0
+.opt:
+    cmp byte [si], '-'
+    jne near .path
+    cmp byte [si+1], 0
+    je near .path                  ; a lone "-" is a name, not an option
+    cmp byte [si+1], ' '
+    je near .path
+    inc si
+.letters:
+    mov al, [si]
+    test al, al
+    jz near .opt_end
+    cmp al, ' '
+    je near .opt_end
+    cmp al, 'a'
+    jne near .not_a
+    or byte [ls_opt], LS_A
+    jmp .letter_next
+.not_a:
+    cmp al, 'l'
+    jne near .not_l
+    or byte [ls_opt], LS_L
+    jmp .letter_next
+.not_l:
+    cmp al, '1'
+    jne near .bad
+    or byte [ls_opt], LS_1
+.letter_next:
+    inc si
+    jmp .letters
+.opt_end:
+    cmp byte [si], ' '
+    jne near .opt
+    inc si
+    jmp .opt_end
+.bad:
+    mov si, msg_lsbad
+    call Print
+    ret
+.path:
     call ResolveDirArg
     jc near path_fail
     mov [dir_want], ax
@@ -5797,59 +6138,680 @@ cmd_ls:
     jc near disk_err
     call LoadFAT
     jc near disk_err
-    xor ax, ax
-    mov [ls_files], ax
-    mov [ls_bytes], ax
-    mov [ls_bytes+2], ax
+    call LsCollect
+    call LsSort
+    test byte [ls_opt], LS_L
+    jnz near LsLong
+    jmp LsColumns
+
+LsCollect:                         ; fills ls_list with the visible entries of dirbuf
+    mov word [ls_n], 0
     mov bx, dirbuf
     mov cx, [dir_ents]
 .l:
+    test cx, cx
+    jz near .done
     mov al, [bx]
     test al, al
-    jz .done
+    jz near .done
     cmp al, 0xE5
-    je .next
+    je near .next
     cmp al, '.'
-    je .next
-    test byte [bx+11], 0x08
-    jnz .next
+    jne near .real
+    test byte [ls_opt], LS_A
+    jz near .next
+    jmp .add
+.real:
+    test byte [bx+11], 0x08        ; volume label
+    jnz near .next
     mov si, bx
     call IsHidden
-    jc .next
-    call PrintName83
+    jc near .next
+.add:
+    mov si, [ls_n]
+    shl si, 1
+    mov [ls_list+si], bx
+    inc word [ls_n]
+.next:
+    add bx, 32
+    dec cx
+    jmp .l
+.done:
+    ret
+
+LsSort:                            ; selection sort of ls_list by 8.3 name
+    mov ax, [ls_n]
+    shl ax, 1
+    mov [ls_lim], ax
+    xor bx, bx
+.out:
+    mov ax, [ls_lim]
+    cmp bx, ax
+    jae near .done
+    mov dx, bx
+    mov cx, bx
+    add cx, 2
+.in:
+    cmp cx, [ls_lim]
+    jae near .swap
+    mov si, cx
+    mov si, [ls_list+si]
+    mov di, dx
+    mov di, [ls_list+di]
+    call NameLess
+    jnc near .keep
+    mov dx, cx
+.keep:
+    add cx, 2
+    jmp .in
+.swap:
+    mov si, dx
+    mov di, [ls_list+si]           ; DI = smallest entry
+    mov si, bx
+    mov ax, [ls_list+si]           ; AX = current entry
+    mov [ls_list+si], di
+    mov si, dx
+    mov [ls_list+si], ax
+    add bx, 2
+    jmp .out
+.done:
+    ret
+
+NameLess:                          ; SI, DI = entries -> CF=1 if name at SI sorts before name at DI
+    push ax
+    push cx
+    push es
+    push ds
+    pop es
+    mov cx, 11
+    repe cmpsb
+    pop es
+    pop cx
+    pop ax
+    ret
+
+LsName:                            ; BX = entry -> tmpname = "NAME.EXT" ("/" for dirs), DX = length
+    push si
+    push di
+    mov si, bx
+    mov di, tmpname
+    call Name83Text
+    mov si, tmpname
+    xor dx, dx
+.len:
+    cmp byte [si], 0
+    je .lend
+    inc si
+    inc dx
+    jmp .len
+.lend:
     test byte [bx+11], 0x10
-    jz .file
-    mov si, msg_dirtag
+    jz .nodir
+    mov byte [si], '/'
+    mov byte [si+1], 0
+    inc dx
+.nodir:
+    pop di
+    pop si
+    ret
+
+LsColumns:                         ; short format: columns sorted top to bottom
+    mov word [ls_width], 0
+    xor cx, cx
+.w:
+    mov ax, [ls_n]
+    shl ax, 1
+    cmp cx, ax
+    jae near .wd
+    mov si, cx
+    mov bx, [ls_list+si]
+    call LsName
+    cmp dx, [ls_width]
+    jbe near .wn
+    mov [ls_width], dx
+.wn:
+    add cx, 2
+    jmp .w
+.wd:
+    add word [ls_width], 2         ; column width = longest name + 2 spaces
+    mov cx, 1                      ; -1: one name per line
+    test byte [ls_opt], LS_1
+    jnz near .cset
+    mov ax, 80
+    xor dx, dx
+    div word [ls_width]            ; AX = how many columns fit in 80
+    mov cx, ax
+    test cx, cx
+    jnz near .cset
+    mov cx, 1
+.cset:
+    mov [ls_cols], cx
+    mov ax, [ls_n]
+    add ax, cx
+    dec ax
+    xor dx, dx
+    div cx                         ; AX = rows = ceil(n / cols)
+    mov [ls_rows], ax
+    mov word [ls_r], 0
+.row:
+    mov ax, [ls_r]
+    cmp ax, [ls_rows]
+    jae near .end
+    mov word [ls_c], 0
+.col:
+    mov ax, [ls_c]
+    cmp ax, [ls_cols]
+    jae near .endrow
+    mul word [ls_rows]
+    add ax, [ls_r]                 ; AX = index of this cell (column-major)
+    cmp ax, [ls_n]
+    jae near .endrow
+    shl ax, 1
+    mov si, ax
+    mov bx, [ls_list+si]
+    call LsName                    ; DX = length
+    mov si, tmpname
+    call Print
+    mov cx, [ls_width]
+    sub cx, dx                     ; padding up to the next column
+    mov ax, [ls_c]
+    inc ax
+    cmp ax, [ls_cols]
+    jae near .nopad
+    mul word [ls_rows]
+    add ax, [ls_r]
+    cmp ax, [ls_n]
+    jae near .nopad
+.sp:
+    mov al, ' '
+    call PutC
+    loop .sp
+.nopad:
+    inc word [ls_c]
+    jmp .col
+.endrow:
+    call PrintNL
+    inc word [ls_r]
+    jmp .row
+.end:
+    ret
+
+LsLong:                            ; ls -l: "total" line, then one line per entry
+    mov word [ls_total], 0
+    xor cx, cx
+.t:
+    mov ax, [ls_n]
+    shl ax, 1
+    cmp cx, ax
+    jae near .td
+    mov si, cx
+    mov bx, [ls_list+si]
+    call LsBlocks
+    add [ls_total], ax
+    add cx, 2
+    jmp .t
+.td:
+    mov si, msg_total
+    call Print
+    mov ax, [ls_total]
+    call PrintDec
+    call PrintNL
+    xor cx, cx
+.r:
+    mov ax, [ls_n]
+    shl ax, 1
+    cmp cx, ax
+    jae near .rd
+    mov si, cx
+    mov bx, [ls_list+si]
+    push cx
+    call LsLine
+    pop cx
+    add cx, 2
+    jmp .r
+.rd:
+    ret
+
+LsBlocks:                          ; BX = entry -> AX = size in 1 KB blocks (a directory counts 1)
+    test byte [bx+11], 0x10
+    jnz near .dir
+    mov ax, [bx+28]
+    mov dx, [bx+30]
+    add ax, 1023
+    adc dx, 0
+    shr ax, 10
+    shl dx, 6
+    or ax, dx
+    ret
+.dir:
+    mov ax, 1
+    ret
+
+LsLine:                            ; BX = entry -> one long-format line
+    test byte [bx+11], 0x10
+    jnz near .d
+    mov al, '-'
+    jmp .type
+.d:
+    mov al, 'd'
+.type:
+    call PutC
+    test byte [bx+11], 0x10
+    jnz near .pdir
+    test byte [bx+11], 0x01        ; read-only file
+    jnz near .pro
+    mov si, perm_rw
+    jmp .perm
+.pdir:
+    mov si, perm_dir
+    jmp .perm
+.pro:
+    mov si, perm_ro
+.perm:
+    call Print
+    mov si, msg_lsowner
+    call Print
+    test byte [bx+11], 0x10
+    jnz near .dsz
+    mov ax, [bx+28]
+    mov dx, [bx+30]
+    jmp .sz
+.dsz:
+    mov ax, [cluster_bytes]
+    xor dx, dx
+.sz:
+    mov cx, 8
+    call PrintRJ
+    mov al, ' '
+    call PutC
+    call LsDate
+    mov al, ' '
+    call PutC
+    call LsName
+    mov si, tmpname
     call Print
     call PrintNL
-    jmp .next
-.file:
+    ret
+
+LsDate:                            ; BX = entry -> "YYYY-MM-DD HH:MM" (from the FAT date and time)
+    mov ax, [bx+24]
+    shr ax, 9
+    add ax, 1980
+    call PrintDec
+    mov al, '-'
+    call PutC
+    mov ax, [bx+24]
+    shr ax, 5
+    and ax, 15
+    call PrintPad2
+    mov al, '-'
+    call PutC
+    mov ax, [bx+24]
+    and ax, 31
+    call PrintPad2
+    mov al, ' '
+    call PutC
+    mov ax, [bx+22]
+    shr ax, 11
+    call PrintPad2
+    mov al, ':'
+    call PutC
+    mov ax, [bx+22]
+    shr ax, 5
+    and ax, 63
+    call PrintPad2
+    ret
+
+PrintPad2:                         ; AX (0..99) -> two decimal digits
+    push ax
+    push cx
+    push dx
+    xor dx, dx
+    mov cx, 10
+    div cx                         ; AX = tens, DX = ones
+    push dx
+    add al, '0'
+    call PutC
+    pop dx
+    mov al, dl
+    add al, '0'
+    call PutC
+    pop dx
+    pop cx
+    pop ax
+    ret
+
+PrintRJ:                           ; DX:AX = unsigned value, CX = width -> right-justified
+    push bx
+    push si
+    push cx
+    call NumToStr
+    mov si, numbuf
+    xor bx, bx
+.len:
+    cmp byte [si+bx], 0
+    je .lend
+    inc bx
+    jmp .len
+.lend:
+    pop cx
+    sub cx, bx
+    jbe near .out
+.pad:
+    mov al, ' '
+    call PutC
+    loop .pad
+.out:
+    call Print
+    pop si
+    pop bx
+    ret
+
+; ---- file helpers for the new commands ---------------------------
+LoadArgFile:                       ; SI = file name -> AX = bytes read into SCRATCH, CF=1 after an error message
+    mov di, fn83
+    call GetPath
+    jc .pf
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jc .nf
+    test byte [di+11], 0x10
+    jnz .isdir
+    mov ax, SCRATCH
+    mov [xfer_seg], ax
+    mov word [xfer_off], 0
+    mov word [xfer_max], 0xF000
+    call LoadFile
+    jc .ioerr
+    clc
+    ret
+.pf:
+    call path_fail
+    stc
+    ret
+.nf:
+    call not_found
+    stc
+    ret
+.isdir:
+    mov si, msg_isdir
+    call Print
+    stc
+    ret
+.ioerr:
+    call disk_err
+    stc
+    ret
+
+StatFlag:                          ; AL = letter, AH = attribute bit, BX = entry -> prints letter or '-'
+    push ax
+    test [bx+11], ah
+    jnz .on
+    mov al, '-'
+.on:
+    call PutC
+    pop ax
+    ret
+
+WcField:                           ; AX = count -> right-justified in 6 columns, then a space
+    xor dx, dx
+    mov cx, 6
+    call PrintRJ
+    mov al, ' '
+    call PutC
+    ret
+
+; ---- new commands -------------------------------------------------
+cmd_head:                          ; head FILE: first 10 lines
+    call LoadArgFile
+    jc near .out
+    mov cx, ax
+    mov dx, 10
+    push es
+    mov ax, [xfer_seg]
+    mov es, ax
+    xor bx, bx
+.l:
+    test cx, cx
+    jz near .end
+    mov al, [es:bx]
+    inc bx
+    dec cx
+    test al, al
+    jz near .l
+    call PutC
+    cmp al, 0x0A
+    jne near .l
+    dec dx
+    jnz near .l
+.end:
+    cmp bx, 0
+    je near .fin
+    cmp byte [es:bx-1], 0x0A
+    je near .fin
+    pop es
+    call PrintNL
+    clc
+    ret
+.fin:
+    pop es
+    clc
+.out:
+    ret
+
+cmd_tail:                          ; tail FILE: last 10 lines
+    call LoadArgFile
+    jc near .out
+    mov cx, ax
+    push es
+    mov ax, [xfer_seg]
+    mov es, ax
+    test cx, cx
+    jz near .fin
+    mov di, cx
+    dec di
+    cmp byte [es:di], 0x0A         ; ignore one trailing newline
+    jne near .back0
+    dec cx
+    jz near .fin
+.back0:
+    mov di, cx
+    xor si, si                     ; start of output (default: whole file)
+    mov dx, 10
+.back:
+    test di, di
+    jz near .go
+    dec di
+    cmp byte [es:di], 0x0A
+    jne near .back
+    dec dx
+    jnz near .back
+    lea si, [di+1]
+.go:
+    mov bx, si
+.l:
+    cmp bx, cx
+    jae near .nl
+    mov al, [es:bx]
+    inc bx
+    test al, al
+    jz near .l
+    call PutC
+    jmp .l
+.nl:
+    pop es
+    call PrintNL
+    clc
+    ret
+.fin:
+    pop es
+    clc
+.out:
+    ret
+
+cmd_wc:                            ; wc FILE: lines, words, bytes, name
+    call LoadArgFile
+    jc near .out
+    mov [wc_b], ax
+    mov word [wc_l], 0
+    mov word [wc_w], 0
+    push es
+    mov ax, [xfer_seg]
+    mov es, ax
+    xor bx, bx
+    xor dl, dl                     ; DL = 1 while inside a word
+.c:
+    cmp bx, [wc_b]
+    jae near .cdone
+    mov al, [es:bx]
+    inc bx
+    cmp al, 0x0A
+    jne near .notlf
+    inc word [wc_l]
+.notlf:
+    cmp al, ' '
+    je near .sp
+    cmp al, 0x09
+    je near .sp
+    cmp al, 0x0A
+    je near .sp
+    cmp al, 0x0D
+    je near .sp
+    test dl, dl
+    jnz near .c
+    mov dl, 1
+    inc word [wc_w]
+    jmp .c
+.sp:
+    xor dl, dl
+    jmp .c
+.cdone:
+    pop es
+    mov ax, [wc_l]
+    call WcField
+    mov ax, [wc_w]
+    call WcField
+    mov ax, [wc_b]
+    call WcField
+    mov si, fn83
+    mov di, tmpname
+    call Name83Text
+    mov si, tmpname
+    call Print
+    call PrintNL
+    clc
+.out:
+    ret
+
+cmd_stat:                          ; stat NAME: details of a file or directory
+    mov di, fn83
+    call GetPath
+    jc near path_fail
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jc near not_found
+    mov bx, di
+    mov si, msg_st_file
+    call Print
+    mov si, bx
+    mov di, tmpname
+    call Name83Text
+    mov si, tmpname
+    call Print
+    call PrintNL
+    mov si, msg_st_type
+    call Print
+    test byte [bx+11], 0x10
+    jnz near .dir
+    mov si, msg_st_reg
+    jmp .ty
+.dir:
+    mov si, msg_st_dir
+.ty:
+    call Print
+    call PrintNL
+    mov si, msg_st_size
+    call Print
     mov ax, [bx+28]
     mov dx, [bx+30]
     call PrintDec32
+    mov si, msg_st_bytes
+    call Print
     call PrintNL
-    inc word [ls_files]
-    add [ls_bytes], ax
-    adc [ls_bytes+2], dx
-.next:
-    add bx, 32
-    loop .l
-.done:
-    mov ax, [ls_files]
+    mov si, msg_st_blocks
+    call Print
+    call LsBlocks
     call PrintDec
-    mov si, msg_files
+    mov si, msg_st_kb
     call Print
-    mov ax, [ls_bytes]
-    mov dx, [ls_bytes+2]
-    call PrintDec32
-    mov si, msg_bytes
+    call PrintNL
+    mov si, msg_st_clu
+    mov ax, [bx+26]
+    call PrintLn
+    mov si, msg_st_attr
     call Print
-    call CountFree
-    mul word [cluster_bytes]
-    mov cx, 1024
-    call Div32by16
-    call PrintDec32
-    mov si, msg_kbfree
+    mov al, 'R'
+    mov ah, 0x01
+    call StatFlag
+    mov al, 'H'
+    mov ah, 0x02
+    call StatFlag
+    mov al, 'S'
+    mov ah, 0x04
+    call StatFlag
+    mov al, 'D'
+    mov ah, 0x10
+    call StatFlag
+    mov al, 'A'
+    mov ah, 0x20
+    call StatFlag
+    call PrintNL
+    mov si, msg_st_mod
+    call Print
+    call LsDate
+    call PrintNL
+    ret
+
+cmd_uname:                         ; uname / uname -a
+    cmp byte [si], '-'
+    jne near .short
+    mov si, msg_uname_a1
+    call Print
+    mov si, host_name
+    call Print
+    mov si, msg_uname_a2
+    call Print
+    ret
+.short:
+    mov si, msg_uname
+    call Print
+    call PrintNL
+    ret
+
+cmd_hostname:
+    mov si, host_name
+    call Print
+    call PrintNL
+    ret
+
+cmd_id:
+    cmp byte [u_root], 0
+    jne near .root
+    mov si, msg_id_u1
+    call Print
+    mov si, u_name
+    call Print
+    mov si, msg_id_u2
+    call Print
+    mov si, u_name
+    call Print
+    mov si, msg_id_end
+    call Print
+    ret
+.root:
+    mov si, msg_id_root
     call Print
     ret
 
@@ -6087,29 +7049,45 @@ cmd_touch:
 
 cmd_cp:
     call CpParse
-    jc .pf
+    jc near .pf
+    mov al, [cp_sdrv]
+    call UseDrive
+    jc near .diskerr
     mov ax, [cp_dsrc]
     mov [dir_want], ax
     mov si, fn83
     call FindEntry
-    jc near not_found
+    jc near .nf
     test byte [di+11], 0x10
-    jnz .isdir
+    jnz near .isdir
     mov ax, SCRATCH
     mov [xfer_seg], ax
     mov word [xfer_off], 0
     mov word [xfer_max], 0xF000
     call LoadFile
-    jc near disk_err
-    mov dx, ax
+    jc near .diskerr
+    mov [cp_size], ax
+    mov al, [cp_ddrv]
+    call UseDrive
+    jc near .diskerr
     mov ax, [cp_ddst]
     mov [dir_want], ax
     mov si, fn83b
-    call SaveFile
-    ret
+    mov dx, [cp_size]
+    call SaveFile               ; prints its own error messages
+    jmp .done
+.diskerr:
+    call disk_err
+    jmp .done
+.nf:
+    call not_found
+    jmp .done
 .isdir:
     mov si, msg_isdir
     call Print
+.done:
+    mov al, [cp_home]           ; cp always returns to the drive it started on
+    call UseDrive
     ret
 .pf:
     cmp byte [gp_err], 0
@@ -6120,72 +7098,138 @@ cmd_cp:
     call Print
     ret
 
-CpParse:                        ; parses two paths: fn83/cp_dsrc and fn83b/cp_ddst
+CpParse:                        ; fn83/cp_dsrc+cp_sdrv, fn83b/cp_ddst+cp_ddrv ; CF=1 on error
+    mov al, [bdrive]            ; each path is resolved from the drive it was typed on
+    mov [cp_home], al
     mov di, fn83
     call GetPath
-    jc .r
+    jc .rfail
     mov [cp_dsrc], ax
+    mov al, [bdrive]
+    mov [cp_sdrv], al
+    mov al, [cp_home]
+    call UseDrive
+    jc .rfail
     mov di, fn83b
     call GetPath
-    jc .r
+    jc .rfail
     mov [cp_ddst], ax
+    mov al, [bdrive]
+    mov [cp_ddrv], al
+    mov al, [cp_home]
+    call UseDrive
+    jc .rfail
     clc
-.r:
+    ret
+.rfail:
+    mov al, [cp_home]
+    call UseDrive
+    stc
     ret
 
 cmd_mv:
     call CpParse
     jc near .pf
+    mov al, [cp_ddrv]
+    call UseDrive
+    jc near .diskerr
     mov ax, [cp_ddst]
     mov [dir_want], ax
     mov si, fn83b
     call FindEntry
-    jnc .exists
+    jnc near .exists
+    mov al, [cp_sdrv]
+    cmp al, [cp_ddrv]
+    jne near .cross
     mov ax, [cp_dsrc]
     cmp ax, [cp_ddst]
-    jne .move
-    mov [dir_want], ax
+    jne near .move
+    mov [dir_want], ax          ; same directory: rename in place
     mov si, fn83
     call FindEntry
-    jc near not_found
+    jc near .nf
     mov si, fn83b
     call Copy11x
     call SaveRoot
-    jc near disk_err
-    ret
+    jc near .diskerr
+    jmp .done
 .move:
     mov ax, [cp_dsrc]
     mov [dir_want], ax
     mov si, fn83
     call FindEntry
-    jc near not_found
+    jc near .nf
     test byte [di+11], 0x10
-    jnz .isdir
+    jnz near .isdir
     mov ax, SCRATCH
     mov [xfer_seg], ax
     mov word [xfer_off], 0
     mov word [xfer_max], 0xF000
     call LoadFile
-    jc near disk_err
-    mov dx, ax
+    jc near .diskerr
+    mov [cp_size], ax
     mov ax, [cp_ddst]
     mov [dir_want], ax
     mov si, fn83b
+    mov dx, [cp_size]
     call SaveFile
-    jc .r
+    jc .done
     mov ax, [cp_dsrc]
     mov [dir_want], ax
     mov si, fn83
     call DeleteFile
-.r:
-    ret
-.isdir:
-    mov si, msg_isdir
-    call Print
-    ret
+    jmp .done
+.cross:                         ; different drives: read, write on target, switch back, delete source
+    mov al, [cp_sdrv]
+    call UseDrive
+    jc near .diskerr
+    mov ax, [cp_dsrc]
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jc near .nf
+    test byte [di+11], 0x10
+    jnz near .isdir
+    mov ax, SCRATCH
+    mov [xfer_seg], ax
+    mov word [xfer_off], 0
+    mov word [xfer_max], 0xF000
+    call LoadFile
+    jc near .diskerr
+    mov [cp_size], ax
+    mov al, [cp_ddrv]
+    call UseDrive
+    jc near .diskerr
+    mov ax, [cp_ddst]
+    mov [dir_want], ax
+    mov si, fn83b
+    mov dx, [cp_size]
+    call SaveFile
+    jc .done
+    mov al, [cp_sdrv]
+    call UseDrive
+    jc near .diskerr
+    mov ax, [cp_dsrc]
+    mov [dir_want], ax
+    mov si, fn83
+    call DeleteFile
+    jmp .done
 .exists:
     mov si, msg_exists
     call Print
+    jmp .done
+.nf:
+    call not_found
+    jmp .done
+.isdir:
+    mov si, msg_isdir
+    call Print
+    jmp .done
+.diskerr:
+    call disk_err
+.done:
+    mov al, [cp_home]           ; mv returns to the drive it started on
+    call UseDrive
     ret
 .pf:
     cmp byte [gp_err], 0
@@ -6336,7 +7380,194 @@ cmd_fsck:
     call PrintNL
     ret
 
+; ---- format X: : low-level FAT12 layout on any disk (not the system disk) ----
+; 512-byte sectors, 224 root entries (14 sectors), 2 FAT copies. Sectors per cluster
+; is chosen so that the FAT never needs more than 9 sectors (the limit MountDrive uses).
+cmd_format_disk:                ; SI = "X" (letter) -> formats that disk after confirmation
+    mov al, [si]
+    call LetterToBios
+    jc near .usage
+    mov [fm_drv], al
+    cmp al, [boot_drive]
+    je near .sys
+    mov al, [fm_drv]
+    call DiskGeom
+    jc near .nodisk
+    mov [dl_cyl], ax
+    mov [dl_heads], bx
+    mov [dl_spt], cx
+    ; total sectors = cyl * heads * spt
+    mov ax, [dl_cyl]
+    mul word [dl_heads]
+    mov cx, [dl_spt]
+    call Mul32by16              ; DX:AX = total sectors
+    cmp dx, 0
+    jne near .toobig            ; FAT12 volumes here are limited to 65535 sectors
+    mov [fm_secs], ax
+    cmp ax, 720                 ; need at least ~360 KB
+    jb near .small
+
+    ; the drive letter must be typed again before anything is written
+    mov si, msg_fm_confirm
+    call Print
+    call ReadLine
+    jc near .cancel
+    mov al, [fm_drv]
+    call BiosLetter
+    mov bl, al
+    mov al, [inbuf]
+    call UpCase
+    cmp al, bl
+    jne near .cancel
+    call PrintNL
+    mov si, msg_fm_busy
+    call Print
+
+    ; sectors per cluster: keep clusters under 3000 (FAT <= 9 sectors)
+    mov byte [fm_spc], 1
+.spc:
+    mov ax, [fm_secs]
+    xor dx, dx
+    movzx cx, byte [fm_spc]
+    div cx
+    cmp ax, 3000
+    jb .spc_ok
+    shl byte [fm_spc], 1
+    cmp byte [fm_spc], 64
+    jb .spc
+.spc_ok:
+    ; sectors per FAT: 1.5 bytes per entry; sectors/spc is an upper bound on clusters
+    mov ax, [fm_secs]
+    xor dx, dx
+    movzx cx, byte [fm_spc]
+    div cx                      ; AX = upper bound on clusters
+    mov cx, ax
+    add cx, cx
+    add cx, ax                  ; cx = clusters * 3
+    add cx, 1023
+    shr cx, 10                  ; sectors per FAT = ceil(clusters * 1.5 / 512)
+    mov [fm_spf], cx
+    mov word [fm_root], 14
+
+    ; write the layout using the target disk's geometry, then restore the current drive
+    movzx ax, byte [bdrive]
+    push ax
+    mov ax, [dl_spt]
+    mov [spt], ax
+    mov ax, [dl_heads]
+    mov [heads], ax
+    call WriteFATLayout
+    mov bl, 0
+    jnc .written
+    mov bl, 1
+.written:
+    pop ax
+    mov [bdrive], al
+    call MountDrive             ; re-read the current drive's geometry and FAT info
+    cmp bl, 0
+    jne near .fail
+    mov si, msg_fm_ok
+    call Print
+    ret
+.usage:
+    mov si, msg_fm_usage
+    call Print
+    ret
+.sys:
+    mov si, msg_fm_sys
+    call Print
+    ret
+.nodisk:
+    mov si, msg_fm_nodisk
+    call Print
+    ret
+.small:
+.toobig:
+    mov si, msg_fm_tooSmall
+    call Print
+    ret
+.cancel:
+    mov si, msg_cancel
+    call Print
+    ret
+.fail:
+    mov si, msg_diskerr
+    call Print
+    ret
+
+WriteFATLayout:                 ; writes boot sector, 2 FATs and an empty root on [fm_drv] (CF on error)
+    push es
+    push ds
+    pop es                      ; ES = kernel segment, where the buffers live
+    mov di, secbuf
+    mov cx, 256
+    xor ax, ax
+    rep stosw
+    mov word [secbuf+11], 512   ; bytes per sector
+    mov al, [fm_spc]
+    mov [secbuf+13], al         ; sectors per cluster
+    mov word [secbuf+14], 1     ; reserved sectors
+    mov byte [secbuf+16], 2     ; FAT count
+    mov word [secbuf+17], 224   ; root entries
+    mov ax, [fm_secs]
+    mov [secbuf+19], ax         ; total sectors (16-bit)
+    mov byte [secbuf+21], 0xF0  ; media descriptor (removable)
+    mov ax, [fm_spf]
+    mov [secbuf+22], ax         ; sectors per FAT
+    mov ax, [dl_spt]
+    mov [secbuf+24], ax
+    mov ax, [dl_heads]
+    mov [secbuf+26], ax
+    mov word [secbuf+510], 0xAA55
+    ; boot sector -> LBA 0
+    mov al, [fm_drv]
+    mov [bdrive], al
+    xor ax, ax
+    mov bx, secbuf
+    call WriteSec
+    jc near .done
+    ; zero every sector after the boot sector: both FATs and the root directory
+    mov di, secbuf
+    mov cx, 256
+    xor ax, ax
+    rep stosw
+    mov bx, secbuf
+    mov ax, 1
+    mov cx, [fm_spf]
+    shl cx, 1                   ; two FAT copies
+    add cx, 14                  ; root directory (224 entries)
+.zero:
+    call WriteSec               ; DiskIO preserves AX and CX
+    jc near .done
+    inc ax
+    loop .zero
+    ; first sector of each FAT: media descriptor and the two reserved entries
+    mov di, secbuf
+    mov cx, 256
+    xor ax, ax
+    rep stosw
+    mov byte [secbuf], 0xF0
+    mov byte [secbuf+1], 0xFF
+    mov byte [secbuf+2], 0xFF
+    mov bx, secbuf
+    mov ax, 1                   ; FAT 1
+    call WriteSec
+    jc near .done
+    mov ax, [fm_spf]
+    inc ax                      ; FAT 2 starts right after FAT 1
+    call WriteSec
+.done:
+    pop es
+    ret
+
 cmd_format:
+    cmp byte [si], 0
+    je .old                     ; no argument: old behaviour (clear the mounted volume)
+    cmp byte [si+1], ':'
+    je near cmd_format_disk
+    cmp byte [si+1], 0
+    je near cmd_format_disk
+.old:
     mov byte [fmt_all], 0
     cmp byte [si], '-'
     jne .ask
@@ -7635,6 +8866,20 @@ sf_ptr         resw 1
 sf_left        resw 1
 ls_files       resw 1
 ls_bytes       resw 2
+ls_col         resw 1
+ls_opt         resb 1
+ls_n           resw 1
+ls_lim         resw 1
+ls_total       resw 1
+ls_width       resw 1
+ls_cols        resw 1
+ls_rows        resw 1
+ls_r           resw 1
+ls_c           resw 1
+wc_l           resw 1
+wc_w           resw 1
+wc_b           resw 1
+ls_list        resw 256
 fk_files       resw 1
 fk_err         resw 1
 fk_lost        resw 1
@@ -7683,6 +8928,29 @@ mk_par         resw 1
 mk_n           resw 1
 cp_dsrc        resw 1
 cp_ddst        resw 1
+cp_sdrv        resb 1
+cp_ddrv        resb 1
+cp_home        resb 1
+cp_size        resw 1
+gp_drv         resb 1
+gp_bios        resb 1
+gp_switch      resb 1
+sb_home        resb 1
+boot_drive     resb 1
+fm_drv         resb 1
+fm_secs        resw 1
+fm_spc         resb 1
+fm_root        resw 1
+fm_spf         resw 1
+fm_total       resw 1
+fm_cls         resw 1
+dl_bios        resb 1
+dl_cur         resb 1
+dl_pick        resb 1
+dl_i           resb 1
+dl_cyl         resw 1
+dl_heads       resw 1
+dl_spt         resw 1
 fk_n           resw 1
 fk_i           resw 1
 ed_dir         resw 1
@@ -7721,6 +8989,9 @@ prompt_fmt     resb 64
 u_run          resb 160
 u_hide         resb 160
 bss_small_end:
+%if bss_small_end > 0xB000
+%error "small BSS block overflows into dirbuf at 0xB000"
+%endif
 
 absolute 0xB000
 dirbuf      resb 7168
