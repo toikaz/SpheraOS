@@ -2295,6 +2295,7 @@ cmd_plb:
     cmp byte [bgflag], 0
     jne .bg
     call WaitTask
+    call GfxText
     ret
 .bg:
     mov si, msg_started
@@ -3240,9 +3241,18 @@ ParseUnary:
     inc si
     jmp ParseUnary
 .n:
+    cmp al, '!'
+    jne .n0
+    inc si
+    jmp .neg
+.n0:
+    mov di, w_exist
+    call TryWord
+    jc near ExistsUnary
     mov di, w_not
     call TryWord
     jnc ParsePrimary
+.neg:
     call ParseUnary
     test ax, ax
     jz .one
@@ -3250,6 +3260,48 @@ ParseUnary:
     ret
 .one:
     mov ax, 1
+    ret
+
+ExistsStr:                      ; ES:SI = string expr -> AX = 1 if file exists
+    sub sp, 256
+    mov di, sp
+    call EvalStr
+    mov bx, sp
+    push si
+    mov si, bx
+    mov di, fn83
+    call GetPath
+    jc .gf
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+.gf:
+    pop si
+    mov ax, 0
+    jc .r
+    mov ax, 1
+.r:
+    add sp, 256
+    ret
+
+ExistsUnary:                    ; exist "f"  or  exist("f")   (also !exist ...)
+    call SkipWs
+    mov byte [ex_paren], 0
+    cmp byte [es:si], '('
+    jne .go
+    inc si
+    mov byte [ex_paren], 1
+.go:
+    call ExistsStr
+    push ax
+    cmp byte [ex_paren], 0
+    je .ok
+    call SkipWs
+    cmp byte [es:si], ')'
+    jne near ErrSyntax
+    inc si
+.ok:
+    pop ax
     ret
 
 ParsePrimary:
@@ -4190,6 +4242,483 @@ st_sleep:
     mov [bx+TK_START], ax
     mov [bx+TK_DUR], dx
     mov byte [bx+TK_STATE], ST_SLEEP
+    mov di, tg_script
+    mov si, lg_sleep
+    mov ax, dx
+    call DLogNum
+    ret
+
+st_at:                          ; at X, Y  -> move console cursor
+    call ParseOr
+    push ax
+    call SkipWs
+    cmp byte [es:si], ','
+    jne .syn
+    inc si
+    call ParseOr
+    pop bx
+    cmp ax, 25
+    jae .r
+    cmp bx, 80
+    jae .r
+    mov [con_row], al
+    mov [con_col], bl
+.r:
+    ret
+.syn:
+    jmp ErrSyntax
+
+st_color:                       ; color N  -> console attribute
+    call ParseOr
+    mov [con_attr], al
+    ret
+
+st_plot:                        ; plot X, Y, "c"  -> one cell in VRAM, cursor unchanged
+    call ParseOr
+    push ax
+    call SkipWs
+    cmp byte [es:si], ','
+    jne .syn
+    inc si
+    call ParseOr
+    push ax
+    call SkipWs
+    cmp byte [es:si], ','
+    jne .syn
+    inc si
+    mov di, strbuf
+    call EvalStr
+    mov dl, [strbuf]
+    pop bx                      ; Y
+    pop cx                      ; X
+    cmp bx, 25
+    jae .r
+    cmp cx, 80
+    jae .r
+    mov ax, bx
+    shl ax, 4                   ; Y*16
+    mov di, bx
+    shl di, 6                   ; Y*64
+    add ax, di                  ; Y*80
+    add ax, cx
+    shl ax, 1
+    mov di, ax
+    mov al, dl
+    mov ah, [con_attr]
+    push es
+    mov bx, VIDEO
+    mov es, bx
+    mov [es:di], ax
+    pop es
+.r:
+    ret
+.syn:
+    jmp ErrSyntax
+
+st_del:                         ; del "NAME"  -> delete a file (expression allowed)
+    mov di, strbuf
+    call EvalStr
+    mov si, strbuf
+    mov di, fn83
+    call GetPath
+    jc .bad
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jc .bad
+    test byte [di+11], 0x10
+    jnz .bad
+    mov si, fn83
+    call DeleteFile
+    jc .bad
+    ret
+.bad:
+    mov dx, msg_pl_nofile
+    jmp RunError
+
+f_size:                         ; size("NAME") -> file size (low 16 bits), 0 if none
+    sub sp, 256
+    mov di, sp
+    call EvalStr
+    mov bx, sp
+    push si
+    mov si, bx
+    mov di, fn83
+    call GetPath
+    jc .z
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jc .z
+    mov ax, [di+28]
+    pop si
+    add sp, 256
+    ret
+.z:
+    pop si
+    xor ax, ax
+    add sp, 256
+    ret
+
+; ---- graphics: mode 13h (320x200x256), VRAM at A000:0000 ----
+GComma:
+    call SkipWs
+    cmp byte [es:si], ','
+    jne near ErrSyntax
+    inc si
+    ret
+
+GArgs:                          ; reads ga_n comma-separated values into ga_args
+    mov word [ga_i], 0
+.l:
+    call ParseOr
+    mov bx, [ga_i]
+    shl bx, 1
+    mov [ga_args+bx], ax
+    inc word [ga_i]
+    mov ax, [ga_i]
+    cmp ax, [ga_n]
+    jae .d
+    call GComma
+    jmp .l
+.d:
+    ret
+
+GPixel:                         ; BX=y CX=x AL=color, ES=A000 (clipped)
+    cmp cx, 320
+    jae .r
+    cmp bx, 200
+    jae .r
+    mov di, bx
+    shl di, 8
+    mov dx, bx
+    shl dx, 6
+    add di, dx
+    add di, cx
+    mov [es:di], al
+.r:
+    ret
+
+GfxText:                        ; leave graphics mode (called at the shell prompt)
+    cmp byte [gfx_on], 0
+    je .r
+    mov ax, 0x0003
+    int 0x10
+    mov byte [gfx_on], 0
+    call ClearScreen
+.r:
+    ret
+
+st_gfx:
+    mov ax, 0x0013
+    int 0x10
+    mov byte [gfx_on], 1
+    push es
+    mov ax, 0xA000
+    mov es, ax
+    xor di, di
+    xor ax, ax
+    mov cx, 32000
+    rep stosw
+    pop es
+    ret
+
+st_gfxoff:
+    call GfxText
+    ret
+
+st_gcls:
+    mov word [ga_n], 1
+    call GArgs
+    mov al, [ga_args]
+    mov ah, al
+    push es
+    mov bx, 0xA000
+    mov es, bx
+    xor di, di
+    mov cx, 32000
+    rep stosw
+    pop es
+    ret
+
+st_pset:
+    mov word [ga_n], 3
+    call GArgs
+    push es
+    mov ax, 0xA000
+    mov es, ax
+    mov bx, [ga_args+2]
+    mov cx, [ga_args]
+    mov al, [ga_args+4]
+    call GPixel
+    pop es
+    ret
+
+st_line:                        ; line x1,y1,x2,y2,c  (Bresenham)
+    mov word [ga_n], 5
+    call GArgs
+    mov ax, [ga_args]
+    mov [gl_x], ax
+    mov ax, [ga_args+2]
+    mov [gl_y], ax
+    mov ax, [ga_args+4]
+    mov [gl_x2], ax
+    mov ax, [ga_args+6]
+    mov [gl_y2], ax
+    mov al, [ga_args+8]
+    mov [gl_c], al
+    mov ax, [gl_x2]
+    sub ax, [gl_x]
+    test ax, ax
+    jns .a1
+    neg ax
+.a1:
+    mov [gl_adx], ax
+    mov ax, [gl_y2]
+    sub ax, [gl_y]
+    test ax, ax
+    jns .a2
+    neg ax
+.a2:
+    neg ax
+    mov [gl_ndy], ax
+    mov word [gl_sx], 1
+    mov ax, [gl_x]
+    cmp ax, [gl_x2]
+    jle .sy
+    mov word [gl_sx], -1
+.sy:
+    mov word [gl_sy], 1
+    mov ax, [gl_y]
+    cmp ax, [gl_y2]
+    jle .ini
+    mov word [gl_sy], -1
+.ini:
+    mov ax, [gl_adx]
+    add ax, [gl_ndy]
+    mov [gl_err], ax
+    push es
+    mov ax, 0xA000
+    mov es, ax
+.lp:
+    mov bx, [gl_y]
+    mov cx, [gl_x]
+    mov al, [gl_c]
+    call GPixel
+    mov ax, [gl_x]
+    cmp ax, [gl_x2]
+    jne .step
+    mov ax, [gl_y]
+    cmp ax, [gl_y2]
+    je .done
+.step:
+    mov ax, [gl_err]
+    shl ax, 1
+    mov [gl_e2], ax
+    cmp ax, [gl_ndy]
+    jl .nox
+    mov ax, [gl_err]
+    add ax, [gl_ndy]
+    mov [gl_err], ax
+    mov ax, [gl_x]
+    add ax, [gl_sx]
+    mov [gl_x], ax
+.nox:
+    mov ax, [gl_e2]
+    cmp ax, [gl_adx]
+    jg .lp
+    mov ax, [gl_err]
+    add ax, [gl_adx]
+    mov [gl_err], ax
+    mov ax, [gl_y]
+    add ax, [gl_sy]
+    mov [gl_y], ax
+    jmp .lp
+.done:
+    pop es
+    ret
+
+st_rect:                        ; rect x,y,w,h,c  (filled)
+    mov word [ga_n], 5
+    call GArgs
+    mov ax, [ga_args]
+    mov [gr_x], ax
+    add ax, [ga_args+4]
+    mov [gr_x2], ax
+    mov ax, [ga_args+2]
+    mov [gr_y], ax
+    add ax, [ga_args+6]
+    mov [gr_y2], ax
+    mov al, [ga_args+8]
+    mov [gr_c], al
+    push es
+    mov ax, 0xA000
+    mov es, ax
+.row:
+    mov ax, [gr_y]
+    cmp ax, [gr_y2]
+    jge .done
+    mov ax, [gr_x]
+    mov [gr_cx], ax
+.col:
+    mov ax, [gr_cx]
+    cmp ax, [gr_x2]
+    jge .nrow
+    mov bx, [gr_y]
+    mov cx, [gr_cx]
+    mov al, [gr_c]
+    call GPixel
+    inc word [gr_cx]
+    jmp .col
+.nrow:
+    inc word [gr_y]
+    jmp .row
+.done:
+    pop es
+    ret
+
+st_gpal:                        ; gpal i,r,g,b  (r,g,b 0..63)
+    mov word [ga_n], 4
+    call GArgs
+    mov dx, 0x3C8
+    mov al, [ga_args]
+    out dx, al
+    inc dx
+    mov al, [ga_args+2]
+    and al, 63
+    out dx, al
+    mov al, [ga_args+4]
+    and al, 63
+    out dx, al
+    mov al, [ga_args+6]
+    and al, 63
+    out dx, al
+    ret
+
+GlyphCopy:                      ; AL = char 0..127 -> gt_glyph (BIOS 8x8 ROM font)
+    push es
+    push si
+    xor ah, ah
+    shl ax, 3
+    add ax, [gt_foff]
+    mov si, ax
+    mov ax, [gt_fseg]
+    mov es, ax
+    mov di, gt_glyph
+    mov cx, 8
+.c:
+    mov al, [es:si]
+    mov [di], al
+    inc si
+    inc di
+    loop .c
+    pop si
+    pop es
+    ret
+
+GDrawGlyph:                     ; draws gt_glyph at gt_x,gt_y in gt_c (ES=A000)
+    mov word [gt_r], 0
+.row:
+    cmp word [gt_r], 8
+    jae .d
+    mov bx, [gt_r]
+    mov al, [gt_glyph+bx]
+    mov [gt_bits], al
+    mov word [gt_k], 0
+.col:
+    cmp word [gt_k], 8
+    jae .nr
+    mov al, [gt_bits]
+    mov cl, 7
+    sub cl, [gt_k]
+    shr al, cl
+    test al, 1
+    jz .sk
+    mov bx, [gt_y]
+    add bx, [gt_r]
+    mov cx, [gt_x]
+    add cx, [gt_k]
+    mov al, [gt_c]
+    call GPixel
+.sk:
+    inc word [gt_k]
+    jmp .col
+.nr:
+    inc word [gt_r]
+    jmp .row
+.d:
+    ret
+
+st_gtext:                       ; gtext x,y,"string",c   (8x8 font, 8 px per char)
+    call ParseOr
+    mov [gt_x], ax
+    call GComma
+    call ParseOr
+    mov [gt_y], ax
+    call GComma
+    mov di, strbuf
+    call EvalStr
+    mov [gt_len], ax
+    call GComma
+    call ParseOr
+    mov [gt_c], al
+    mov ax, [gt_x]
+    mov [gt_x0], ax
+    mov ax, 0x1130
+    mov bh, 3
+    int 0x10
+    mov [gt_fseg], es
+    mov [gt_foff], bp
+    push es
+    mov ax, 0xA000
+    mov es, ax
+    mov word [gt_i], 0
+.ch:
+    mov bx, [gt_i]
+    cmp bx, [gt_len]
+    jae .done
+    mov al, [strbuf+bx]
+    cmp al, 128
+    jb .ok
+    mov al, ' '
+.ok:
+    call GlyphCopy
+    mov ax, [gt_i]
+    shl ax, 3
+    add ax, [gt_x0]
+    mov [gt_x], ax
+    call GDrawGlyph
+    inc word [gt_i]
+    jmp .ch
+.done:
+    pop es
+    ret
+
+f_pget:                         ; pget(x,y) -> colour (0 if off screen)
+    call ParseOr
+    mov [ga_args], ax
+    call GComma
+    call ParseOr
+    mov bx, ax
+    mov cx, [ga_args]
+    xor ax, ax
+    cmp cx, 320
+    jae .r
+    cmp bx, 200
+    jae .r
+    mov di, bx
+    shl di, 8
+    mov dx, bx
+    shl dx, 6
+    add di, dx
+    add di, cx
+    push es
+    mov ax, 0xA000
+    mov es, ax
+    mov al, [es:di]
+    xor ah, ah
+    pop es
+.r:
     ret
 
 st_save:
@@ -4291,6 +4820,8 @@ st_load:
     jmp ErrSyntax
 
 ; ---- tables ---------------------------------------------------
+k_gfxwait   db "gfxwait", 0
+
 kw_table:
     dw k_print, st_print
     dw k_input, st_input
@@ -4312,6 +4843,20 @@ kw_table:
     dw k_save, st_save
     dw k_load, st_load
     dw k_rem, st_rem
+    dw k_at, st_at
+    dw k_plc, st_color
+    dw k_plot, st_plot
+    dw k_del, st_del
+    dw k_log, st_log
+    dw k_gfx, st_gfx
+    dw k_gfxoff, st_gfxoff
+    dw k_gcls, st_gcls
+    dw k_pset, st_pset
+    dw k_line, st_line
+    dw k_rect, st_rect
+    dw k_gtext, st_gtext
+    dw k_gpal, st_gpal
+    dw k_gfxwait, st_sleep
     dw 0
 
 fn_table:
@@ -4323,6 +4868,8 @@ fn_table:
     dw k_ticks, f_ticks
     dw k_key, f_key
     dw k_exists, f_exists
+    dw k_size, f_size
+    dw k_pget, f_pget
     dw 0
 
 sfn_table:
@@ -4368,6 +4915,25 @@ k_exists    db "exists", 0
 k_chr       db "chr", 0
 k_str       db "str", 0
 k_mid       db "mid", 0
+k_at        db "at", 0
+k_plc       db "color", 0
+k_plot      db "plot", 0
+k_del       db "del", 0
+k_size      db "size", 0
+k_log       db "log", 0
+k_gfx       db "gfx", 0
+k_gfxoff    db "gfxoff", 0
+k_gcls      db "gcls", 0
+k_pset      db "pset", 0
+k_line      db "line", 0
+k_rect      db "rect", 0
+k_gtext     db "gtext", 0
+k_gpal      db "gpal", 0
+k_pget      db "pget", 0
+w_exist     db "exist", 0
+n_bootlog   db "bootlog", 0
+n_lsdev     db "lsdev", 0
+msg_pl_nofile db "file not found", 0
 
 ; ------------------------------------------------------------
 ; Pulsar editor (buffer at EDSEG:0, direct video via FS)
@@ -4974,6 +5540,8 @@ cmd_table:
     dw n_uname, cmd_uname
     dw n_hostname, cmd_hostname
     dw n_id, cmd_id
+    dw n_bootlog, cmd_bootlog
+    dw n_lsdev, cmd_lsdev
     dw 0
 
 n_help      db "help", 0
@@ -5177,6 +5745,10 @@ msg_plbhelp db "Plumbum (PLB) language", 10
             db " ops: + - * / %  == != < > <= >=  and or not ( )", 10
             db " funcs: len asc val rnd(n) abs ticks() key() exists(", '"f"', ")", 10
             db "        chr(n) str(n) mid(s$, start, count)", 10
+            db " at x,y   color n   plot x,y,", '"c"', "   del ", '"f"', "   size(", '"f"', ")", 10
+            db " if exist ", '"f"', "   if !exist ", '"f"', "   log ", '"txt"', "   bootlog  lsdev", 10
+            db " gfx  gfxoff  gcls c  pset x,y,c  line x1,y1,x2,y2,c", 10
+            db "      rect x,y,w,h,c  gtext x,y,", '"s"', ",c  gpal i,r,g,b  pget(x,y)", 10
             db " comments: # ...      shell commands work in scripts too", 10
             db " run: plb file.plb      background: plb file.plb &", 10, 0
 
@@ -7678,6 +8250,325 @@ KlogNum:                        ; SI = label, AX = number
     call KlogEnd
     ret
 
+; ---- driver/kernel log: buffer dlog, flushed to /TMP/BOOT.LOG ----
+DPutC:                          ; AL -> dlog (all regs preserved)
+    pusha
+    mov bx, [dlog_len]
+    cmp bx, 1020
+    jae .x
+    mov [dlog+bx], al
+    inc word [dlog_len]
+.x:
+    popa
+    ret
+
+DAppend:                        ; DS:SI asciiz -> dlog
+    pusha
+.l:
+    mov al, [si]
+    test al, al
+    jz .d
+    call DPutC
+    inc si
+    jmp .l
+.d:
+    popa
+    ret
+
+DLogTime:                       ; writes "[sss.cc] "
+    pusha
+    mov al, '['
+    call DPutC
+    call CentiSecs
+    mov cx, 100
+    call Div32by16              ; DX:AX = seconds, BX = hundredths
+    call NumToStr
+    mov si, numbuf
+    call DAppend
+    mov al, '.'
+    call DPutC
+    mov ax, bx
+    cmp ax, 10
+    jae .c2
+    push ax
+    mov al, '0'
+    call DPutC
+    pop ax
+.c2:
+    xor dx, dx
+    call NumToStr
+    mov si, numbuf
+    call DAppend
+    mov al, ']'
+    call DPutC
+    mov al, ' '
+    call DPutC
+    popa
+    ret
+
+DLogHead:                       ; DI = tag  -> "[sss.cc] [TAG] "
+    pusha
+    call DLogTime
+    mov al, '['
+    call DPutC
+    mov si, di
+    call DAppend
+    mov al, ']'
+    call DPutC
+    mov al, ' '
+    call DPutC
+    popa
+    ret
+
+DLog:                           ; DI = tag, SI = message
+    pusha
+    call DLogHead
+    call DAppend
+    mov al, 10
+    call DPutC
+    popa
+    ret
+
+DLogNum:                        ; DI = tag, SI = label, AX = number
+    pusha
+    call DLogHead
+    call DAppend
+    xor dx, dx
+    call NumToStr
+    mov si, numbuf
+    call DAppend
+    mov al, 10
+    call DPutC
+    popa
+    ret
+
+EnsureTmp:                      ; create /TMP if missing (every boot)
+    mov si, lp_tmp
+    mov di, fn83
+    call GetPath
+    jc .r
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jnc .r
+    mov si, lp_mkdirtmp
+    mov di, cmdbuf
+    call CopyStr
+    mov si, cmdbuf
+    call ShellBuiltin
+.r:
+    ret
+
+DLogFlush:                      ; write dlog to /TMP/BOOT.LOG
+    mov si, lp_bootlog
+    mov di, fn83
+    call GetPath
+    jc .r
+    mov [dir_want], ax
+    mov ax, es
+    mov [xfer_seg], ax
+    mov word [xfer_off], dlog
+    mov dx, [dlog_len]
+    mov si, fn83
+    call SaveFile
+.r:
+    ret
+
+DbgHw:                          ; BIOS hardware probe -> log
+    int 0x11
+    mov di, tg_dev
+    mov si, lg_equip
+    call DLogNum
+    mov di, tg_mouse
+    test ax, 0x0004
+    jz .nm
+    mov si, lm_mouse_yes
+    jmp .pm
+.nm:
+    mov si, lm_mouse_no
+.pm:
+    call DLog
+    mov di, tg_kbd
+    mov ah, 2
+    int 0x16
+    xor ah, ah
+    mov si, lg_kbdfl
+    call DLogNum
+    in al, 0x64
+    xor ah, ah
+    mov si, lg_kbdst
+    call DLogNum
+    mov di, tg_video
+    mov ah, 0x0F
+    int 0x10
+    movzx cx, ah
+    movzx dx, al
+    mov ax, cx
+    mov si, lg_vcols
+    call DLogNum
+    mov ax, dx
+    mov si, lg_vmode
+    call DLogNum
+    ret
+
+DbgFs:                          ; filesystem / geometry -> log
+    mov di, tg_fs
+    mov si, lg_ncl
+    mov ax, [ncl]
+    call DLogNum
+    mov si, lg_rootent
+    mov ax, [rootent]
+    call DLogNum
+    mov si, lg_spc
+    mov ax, [spc]
+    call DLogNum
+    mov si, lg_nfats
+    mov ax, [nfats]
+    call DLogNum
+    mov si, lg_totsec
+    mov ax, [totsec]
+    call DLogNum
+    mov si, lg_spf
+    mov ax, [spf]
+    call DLogNum
+    mov si, lg_rsvd
+    mov ax, [rsvd]
+    call DLogNum
+    mov si, lg_rootst
+    mov ax, [root_start]
+    call DLogNum
+    mov si, lg_datast
+    mov ax, [data_start]
+    call DLogNum
+    mov di, tg_dev
+    mov si, lg_spt
+    mov ax, [spt]
+    call DLogNum
+    mov si, lg_heads
+    mov ax, [heads]
+    call DLogNum
+    ret
+
+cmd_bootlog:
+    mov cx, [dlog_len]
+    xor bx, bx
+.l:
+    test cx, cx
+    jz .d
+    mov al, [dlog+bx]
+    call PutC
+    inc bx
+    dec cx
+    jmp .l
+.d:
+    ret
+
+cmd_lsdev:
+    mov si, lv_con
+    call Print
+    mov al, [con_attr]
+    call PrintHexB
+    call PrintNL
+    mov si, lv_kbd
+    call Print
+    mov ah, 2
+    int 0x16
+    xor ah, ah
+    call PrintDec
+    call PrintNL
+    mov si, lv_mouse
+    call Print
+    int 0x11
+    test ax, 4
+    jz .nm
+    mov si, lm_mouse_yes
+    jmp .pm
+.nm:
+    mov si, lm_mouse_no
+.pm:
+    call Print
+    call PrintNL
+    mov si, lv_disk
+    call Print
+    mov al, [bdrive]
+    call PrintHexB
+    mov si, lv_spt
+    call Print
+    mov ax, [spt]
+    call PrintDec
+    mov si, lv_heads
+    call Print
+    mov ax, [heads]
+    call PrintDec
+    call PrintNL
+    mov si, lv_fs
+    call Print
+    cmp byte [dl_fs], 0
+    je .nofs
+    mov ax, [ncl]
+    call PrintDec
+    mov si, lv_clu
+    call Print
+    jmp .fe
+.nofs:
+    mov si, lv_none
+    call Print
+.fe:
+    call PrintNL
+    ret
+
+st_log:                         ; log "text"  -> SCRIPT tag in dlog
+    mov di, strbuf
+    call EvalStr
+    mov di, tg_script
+    mov si, strbuf
+    call DLog
+    ret
+
+tg_kern     db "KERN", 0
+tg_dev      db "DEV", 0
+tg_mouse    db "MOUSE", 0
+tg_kbd      db "KBD", 0
+tg_video    db "VIDEO", 0
+tg_fs       db "FS", 0
+tg_script   db "SCRIPT", 0
+lm_kboot    db "boot sequence started", 0
+lm_kready   db "kernel ready", 0
+lm_tmpok    db "/TMP checked", 0
+lg_mem      db "conventional memory KB=", 0
+lg_bdrv     db "boot drive=", 0
+lg_equip    db "equipment word=", 0
+lm_mouse_yes db "PS/2 pointing device present", 0
+lm_mouse_no db "no PS/2 pointing device", 0
+lg_kbdfl    db "shift flags=", 0
+lg_kbdst    db "ps2 controller status=", 0
+lg_vcols    db "columns=", 0
+lg_vmode    db "video mode=", 0
+lg_ncl      db "clusters=", 0
+lg_rootent  db "root entries=", 0
+lg_spc      db "sectors per cluster=", 0
+lg_nfats    db "fat copies=", 0
+lg_totsec   db "total sectors=", 0
+lg_spf      db "sectors per fat=", 0
+lg_rsvd     db "reserved sectors=", 0
+lg_rootst   db "root start sector=", 0
+lg_datast   db "data start sector=", 0
+lg_spt      db "spt=", 0
+lg_heads    db "heads=", 0
+lp_bootlog  db "/TMP/BOOT.LOG", 0
+lp_tmp      db "/TMP", 0
+lp_mkdirtmp db "mkdir /TMP", 0
+lv_con      db "console : VGA text 80x25 attr=0x", 0
+lv_kbd      db "keyboard: BIOS int 16h shift flags=", 0
+lv_mouse    db "mouse   : ", 0
+lv_disk     db "disk    : boot drive 0x", 0
+lv_spt      db " spt=", 0
+lv_heads    db " heads=", 0
+lv_fs       db "fs      : ", 0
+lv_clu      db " FAT12 clusters", 0
+lv_none     db "none (no FAT12 volume)", 0
+lg_sleep    db "sleep ticks=", 0
+
 Elevate:                        ; become root for kernel-internal file access
     mov al, [u_root]
     mov [u_save], al
@@ -8641,10 +9532,16 @@ boot_main:
     pop ds
     mov si, kl_boot
     call Klog
+    mov di, tg_kern
+    mov si, lm_kboot
+    call DLog
     call KlogBegin
     mov si, kl_mem
     call Print
     int 0x12
+    mov di, tg_kern
+    mov si, lg_mem
+    call DLogNum
     call PrintDec
     mov si, kl_kb
     call Print
@@ -8667,6 +9564,11 @@ boot_main:
     mov al, [bdrive]
     call PrintHexB
     call KlogEnd
+    call DbgHw
+    movzx ax, byte [bdrive]
+    mov di, tg_dev
+    mov si, lg_bdrv
+    call DLogNum
     call MountDrive
     jnc .mok
     mov si, kl_nofs
@@ -8674,6 +9576,12 @@ boot_main:
     call InitDefaults
     jmp .nofs
 .mok:
+    mov byte [dl_fs], 1
+    call EnsureTmp
+    mov di, tg_fs
+    mov si, lm_tmpok
+    call DLog
+    call DbgFs
     call KlogBegin
     mov si, kl_fs
     call Print
@@ -8713,6 +9621,13 @@ boot_main:
 .nocfg:
 .nofs:
     call ApplyColor
+    mov di, tg_kern
+    mov si, lm_kready
+    call DLog
+    cmp byte [dl_fs], 0
+    je .noflush
+    call DLogFlush
+.noflush:
     mov si, kl_ready
     call Klog
     call PrintNL
@@ -8769,7 +9684,7 @@ def_users   db "# user:password:role:run-allowed-globs:hidden-globs", 10
             db "# role = admin or user.  Globs are upper-case absolute paths,", 10
             db "# e.g.  bob:1234:user:/GAMES/*,/APPS/*:/SECRET/*,/PRIVATE", 10
             db "root:root:admin::", 10, 0
-msg_login   db "login: ", 0
+msg_login   db "Login: ", 0
 msg_pass    db "Password: ", 0
 msg_badlogin db "Login incorrect.", 10, 0
 msg_denied  db "Permission denied.", 10, 0
@@ -8988,6 +9903,42 @@ host_name      resb 16
 prompt_fmt     resb 64
 u_run          resb 160
 u_hide         resb 160
+ex_paren       resb 1
+dl_fs          resb 1
+dlog_len       resw 1
+gfx_on         resb 1
+ga_n           resw 1
+ga_i           resw 1
+ga_args        resw 8
+gl_x           resw 1
+gl_y           resw 1
+gl_x2          resw 1
+gl_y2          resw 1
+gl_adx         resw 1
+gl_ndy         resw 1
+gl_sx          resw 1
+gl_sy          resw 1
+gl_err         resw 1
+gl_e2          resw 1
+gl_c           resb 1
+gr_x           resw 1
+gr_x2          resw 1
+gr_y           resw 1
+gr_y2          resw 1
+gr_cx          resw 1
+gr_c           resb 1
+gt_x           resw 1
+gt_x0          resw 1
+gt_y           resw 1
+gt_c           resb 1
+gt_i           resw 1
+gt_len         resw 1
+gt_fseg        resw 1
+gt_foff        resw 1
+gt_r           resw 1
+gt_k           resw 1
+gt_bits        resb 1
+gt_glyph       resb 8
 bss_small_end:
 %if bss_small_end > 0xB000
 %error "small BSS block overflows into dirbuf at 0xB000"
@@ -8999,3 +9950,4 @@ fatbuf      resb 4608
 secbuf      resb 512
 klog        resb 2048
 fsck_map    resb 512
+dlog        resb 1024
