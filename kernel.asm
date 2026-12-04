@@ -1,5 +1,5 @@
 ; ============================================================
-;  SpheraOS v3.0  -  kernel.asm
+;  SpheraOS v5.5  -  kernel.asm
 ;  Plumbum shell + PLB language, FAT12, multitasking, Pulsar
 ;  Build: nasm -f bin kernel.asm -o kernel.bin
 ; ============================================================
@@ -5543,7 +5543,6 @@ cmd_table:
     dw n_uname, cmd_uname
     dw n_hostname, cmd_hostname
     dw n_id, cmd_id
-    dw n_mouse, cmd_mouse
     dw n_bootlog, cmd_bootlog
     dw n_lsdev, cmd_lsdev
     dw 0
@@ -5607,7 +5606,7 @@ msg_banner  db 10
             db "  ___ ___ _                  ___  ___", 10
             db " / __| _ \ |_  ___ _ _ __ _ / _ \/ __|", 10
             db " \__ \  _/ ' \/ -_) '_/ _` | (_) \__ \", 10
-            db " |___/_| |_||_\___|_| \__,_|\___/|___/  v3.0", 10
+            db " |___/_| |_||_\___|_| \__,_|\___/|___/  v5.5", 10
             db 10
             db " Plumbum shell + PLB language. Type 'help'.", 10, 10, 0
 msg_nomount db "No FAT12 filesystem found on this drive.", 10, 0
@@ -5671,7 +5670,7 @@ msg_fk_fixed db "Lost clusters were freed.", 10, 0
 msg_mem1    db "Conventional memory: ", 0
 msg_mem2    db " KB", 10, "Task memory reserved: ", 0
 msg_mem3    db " KB", 10, 0
-msg_ver     db "SpheraOS 3.0 - Plumbum shell, PLB interpreter, FAT12, multitasking", 10, 0
+msg_ver     db "SpheraOS 5.5 - Plumbum shell, PLB interpreter, FAT12, multitasking", 10, 0
 msg_up      db "up ", 0
 msg_bye     db "Powering off...", 10, 0
 msg_notask  db "No free task slots (kill something).", 10, 0
@@ -5688,7 +5687,7 @@ ps_bg       db "bg   ", 0
 
 msg_fetch_logo db 10
             db "   .-''''-.      ", 0
-msg_f_os    db "SpheraOS 3.0", 10
+msg_f_os    db "SpheraOS 5.5", 10
             db "  /  .--.  \     ", 0
 msg_f_kern  db "Shell: Plumbum  Lang: PLB", 10
             db " |  (    )  |    ", 0
@@ -5765,7 +5764,7 @@ perm_dir     db "rwxr-xr-x", 0
 msg_lsowner  db " 1 root root ", 0
 msg_uname    db "SpheraOS", 0
 msg_uname_a1 db "SpheraOS ", 0
-msg_uname_a2 db " 3.0 Plumbum shell, PLB, FAT12, i386", 10, 0
+msg_uname_a2 db " 5.5 Plumbum shell, PLB, FAT12, i386", 10, 0
 msg_id_root  db "uid=0(root) gid=0(root)", 10, 0
 msg_id_u1    db "uid=1000(", 0
 msg_id_u2    db ") gid=1000(", 0
@@ -8214,7 +8213,7 @@ n_pwd       db "pwd", 0
 ;  /SYS/USERS.CFG    user:password:role:run-globs:hidden-globs
 ; ============================================================
 CFGMAX      equ 0x3000
-API_MAX     equ 18
+API_MAX     equ 16
 ST_GUI      equ 4
 
 CopyN:                          ; DS:SI -> DS:DI, at most CX chars, NUL-terminated
@@ -9507,7 +9506,6 @@ api_table:
     dw api_bad, api_print, api_putc, api_readline, api_getkey, api_wfile
     dw api_rfile, api_color, api_mkdir, api_exec, api_exists, api_ticks
     dw api_alloc, api_free, api_list, api_cls
-    dw api_mouse_pos, api_mouse_btn
 
 ; ============================================================
 ; CPU exceptions -> kernel panic.
@@ -9672,233 +9670,6 @@ DLogL:
     ret
 
 ; ============================================================
-; PS/2 mouse (8042 aux port, IRQ12 = INT 74h)
-; ============================================================
-Kbc_wait_in:                    ; wait until the 8042 input buffer is empty (bounded)
-    push cx
-    mov cx, 0xFFFF
-.l:
-    in al, 0x64
-    test al, 0x02
-    jz .d
-    loop .l
-.d:
-    pop cx
-    ret
-
-Kbc_wait_out:                   ; wait until the 8042 output buffer has data (bounded)
-    push cx
-    mov cx, 0xFFFF
-.l:
-    in al, 0x64
-    test al, 0x01
-    jnz .d
-    loop .l
-.d:
-    pop cx
-    ret
-
-MouseCmd:                       ; AL = command for the mouse -> CF=1 if no ACK (0FAh)
-    mov bl, al
-    call Kbc_wait_in
-    mov al, 0xD4                ; next byte goes to the aux (mouse) port
-    out 0x64, al
-    call Kbc_wait_in
-    mov al, bl
-    out 0x60, al
-    call Kbc_wait_out
-    in al, 0x60
-    cmp al, 0xFA
-    jne .bad
-    clc
-    ret
-.bad:
-    stc
-    ret
-
-MouseInit:
-    mov byte [ms_ok], 0
-    mov byte [ms_idx], 0
-    mov word [ms_x], 320
-    mov word [ms_y], 240
-    mov byte [ms_btn], 0
-    call Kbc_wait_in
-    mov al, 0xA8                ; enable the aux port
-    out 0x64, al
-    call Kbc_wait_in
-    mov al, 0x20                ; read the 8042 command byte
-    out 0x64, al
-    call Kbc_wait_out
-    in al, 0x60
-    or al, 0x02                 ; enable IRQ12
-    and al, 0xDF                ; enable the aux clock
-    mov bl, al
-    call Kbc_wait_in
-    mov al, 0x60                ; write the 8042 command byte
-    out 0x64, al
-    call Kbc_wait_in
-    mov al, bl
-    out 0x60, al
-
-    mov al, 0xF6                ; set defaults
-    call MouseCmd
-    jc .none
-    mov al, 0xF4                ; enable data reporting
-    call MouseCmd
-    jc .none
-
-    push ds
-    xor ax, ax
-    mov ds, ax
-    mov word [0x74*4], MouseIRQ
-    mov word [0x74*4+2], KSEG
-    pop ds
-
-    in al, 0xA1                 ; unmask IRQ12 on the slave PIC
-    and al, 0xEF
-    out 0xA1, al
-    in al, 0x21                 ; unmask IRQ2 (cascade) on the master PIC
-    and al, 0xFB
-    out 0x21, al
-
-    mov byte [ms_ok], 1
-    mov al, 0
-    mov di, tg_mouse
-    mov si, lm_mouse_ready
-    call DLogL
-    ret
-.none:
-    mov al, 1
-    mov di, tg_mouse
-    mov si, lm_mouse_none
-    call DLogL
-    ret
-
-MouseIRQ:                       ; IRQ12: collects 3-byte packets
-    push ax
-    push bx
-    push ds
-    push cs
-    pop ds
-    in al, 0x64
-    test al, 0x20               ; AUXB: the byte came from the mouse
-    jz .eoi
-    in al, 0x60
-    mov bl, [ms_idx]
-    xor bh, bh
-    test bl, bl
-    jnz .store
-    test al, 0x08               ; byte 0 always has bit 3 set: resync otherwise
-    jz .eoi
-.store:
-    mov [ms_pkt+bx], al
-    inc byte [ms_idx]
-    cmp byte [ms_idx], 3
-    jb .eoi
-    mov byte [ms_idx], 0
-    call MouseApply
-.eoi:
-    mov al, 0x20
-    out 0xA0, al
-    out 0x20, al
-    pop ds
-    pop bx
-    pop ax
-    iret
-
-MouseApply:                     ; ms_pkt[0..2] -> ms_x, ms_y, ms_btn (clamped)
-    mov al, [ms_pkt]
-    and al, 0x07
-    mov [ms_btn], al
-    xor ah, ah
-    mov al, [ms_pkt+1]          ; X: sign in bit 4 of byte 0
-    test byte [ms_pkt], 0x10
-    jz .xp
-    mov ah, 0xFF
-.xp:
-    mov bx, [ms_x]
-    add bx, ax
-    jns .x1
-    xor bx, bx
-.x1:
-    cmp bx, 639
-    jbe .x2
-    mov bx, 639
-.x2:
-    mov [ms_x], bx
-    xor ah, ah
-    mov al, [ms_pkt+2]          ; Y: sign in bit 5 of byte 0
-    test byte [ms_pkt], 0x20
-    jz .yp
-    mov ah, 0xFF
-.yp:
-    neg ax                      ; PS/2 Y grows upwards, screen Y grows downwards
-    mov bx, [ms_y]
-    add bx, ax
-    jns .y1
-    xor bx, bx
-.y1:
-    cmp bx, 479
-    jbe .y2
-    mov bx, 479
-.y2:
-    mov [ms_y], bx
-    ret
-
-api_mouse_pos:                  ; int 80h AH=11h -> AX = x, CX = y
-    mov ax, [ms_x]
-    mov [api_rax], ax
-    mov ax, [ms_y]
-    mov [api_rcx], ax
-    ret
-
-api_mouse_btn:                  ; int 80h AH=12h -> AX = buttons (bit0 left, bit1 right, bit2 middle)
-    xor ah, ah
-    mov al, [ms_btn]
-    mov [api_rax], ax
-    ret
-
-cmd_mouse:                      ; live readout, any key stops
-    cmp byte [ms_ok], 0
-    jne .go
-    mov si, msg_nomouse
-    call Print
-    ret
-.go:
-    mov si, msg_mouse_hint
-    call Print
-    call PrintNL
-.l:
-    mov ah, 1
-    int 0x16
-    jnz .done
-    mov al, 13
-    call PutC
-    mov si, msg_mx
-    call Print
-    mov ax, [ms_x]
-    call PrintDec
-    mov si, msg_my
-    call Print
-    mov ax, [ms_y]
-    call PrintDec
-    mov si, msg_mb
-    call Print
-    mov al, [ms_btn]
-    xor ah, ah
-    call PrintDec
-    mov al, ' '
-    call PutC
-    sti
-    hlt
-    jmp .l
-.done:
-    xor ah, ah
-    int 0x16
-    call PrintNL
-    ret
-
-; ============================================================
 ; /SYS/DEVICES: one text file per device, rewritten at every boot
 ; ============================================================
 DevBegin:
@@ -10013,34 +9784,6 @@ WriteDevices:
     call WriteDevFile
 
     call DevBegin
-    mov si, dv_mouse
-    call DevStr
-    cmp byte [ms_ok], 0
-    je .mn
-    mov si, dv_yes
-    jmp .ms
-.mn:
-    mov si, dv_no
-.ms:
-    call DevStr
-    mov si, dv_x
-    call DevStr
-    mov ax, [ms_x]
-    call DevNum
-    mov si, dv_y
-    call DevStr
-    mov ax, [ms_y]
-    call DevNum
-    mov si, dv_btn
-    call DevStr
-    mov al, [ms_btn]
-    xor ah, ah
-    call DevNum
-    call DevNL
-    mov si, lp_mouse
-    call WriteDevFile
-
-    call DevBegin
     mov si, dv_disk
     call DevStr
     mov al, [bdrive]
@@ -10098,13 +9841,10 @@ WriteDevices:
 ; ============================================================
 ; Data for the blocks above
 ; ============================================================
-n_mouse      db "mouse", 0
 tg_panic     db "PANIC", 0
 lvl_names    db "INFO ", "WARN ", "ERR  "
 lm_panic     db "kernel panic: CPU exception", 0
 lm_exc_ok    db "exception handlers installed (CPU 0-7 -> panic)", 0
-lm_mouse_ready db "PS/2 mouse ready (IRQ12)", 0
-lm_mouse_none  db "no PS/2 mouse answered, mouse disabled", 0
 lm_dev_ok    db "devices written to /SYS/DEVICES", 0
 panic_head   db 10, "*** KERNEL PANIC ***", 10, 0
 panic_cpu    db "CPU exception ", 0
@@ -10128,28 +9868,16 @@ exc_n5       db "bound range exceeded (#BR)", 0
 exc_n6       db "invalid opcode (#UD)", 0
 exc_n7       db "device not available (#NM)", 0
 exc_names    dw exc_n0, exc_n1, exc_n2, exc_n3, exc_n4, exc_n5, exc_n6, exc_n7
-msg_nomouse  db "mouse: no PS/2 mouse detected", 10, 0
-msg_mouse_hint db "live mouse readout (press any key to stop)", 0
-msg_mx       db "x=", 0
-msg_my       db " y=", 0
-msg_mb       db " buttons=", 0
 lp_devdir    db "/SYS/DEVICES", 0
 lp_mkdevdir  db "mkdir /SYS/DEVICES", 0
 lp_kbd       db "/SYS/DEVICES/KBD", 0
 lp_console   db "/SYS/DEVICES/CONSOLE", 0
-lp_mouse     db "/SYS/DEVICES/MOUSE", 0
 lp_disk      db "/SYS/DEVICES/DISK", 0
 lp_memory    db "/SYS/DEVICES/MEMORY", 0
 lp_timer     db "/SYS/DEVICES/TIMER", 0
 lp_cpu       db "/SYS/DEVICES/CPU", 0
 dv_kbd       db "name: keyboard", 10, "bus: 8042 (port 0x60)", 10, "driver: BIOS int 16h", 10, "status: present", 10, 0
 dv_console   db "name: VGA text console", 10, "mode: 80x25", 10, "vram: 0xB800", 10, "driver: kernel (direct VRAM)", 10, "status: present", 10, 0
-dv_mouse     db "name: PS/2 mouse", 10, "bus: 8042 aux port", 10, "irq: 12 (int 74h)", 10, "status: ", 0
-dv_yes       db "present", 10, 0
-dv_no        db "not found", 10, 0
-dv_x         db "x: ", 0
-dv_y         db 10, "y: ", 0
-dv_btn       db 10, "buttons: ", 0
 dv_disk      db "name: boot disk", 10, "drive: 0x", 0
 dv_spt       db 10, "sectors per track: ", 0
 dv_heads     db 10, "heads: ", 0
@@ -10282,7 +10010,6 @@ boot_main:
     mov word [0x202], KSEG
     pop ds
     call InstallExceptions
-    call MouseInit
     mov si, kl_boot
     call Klog
     mov di, tg_kern
@@ -10399,7 +10126,7 @@ boot_main:
     call ShellBuiltin
     jmp shell
 
-kl_boot     db "SpheraOS 4.0 starting (16-bit real mode kernel)", 0
+kl_boot     db "SpheraOS 5.5 starting (16-bit real mode kernel)", 0
 kl_mem      db "bios: conventional memory ", 0
 kl_kb       db " KB", 0
 kl_con      db "console: VGA text 80x25, direct VRAM driver", 0
@@ -10706,12 +10433,6 @@ secbuf      resb 512
 klog        resb 2048
 fsck_map    resb 512
 dlog        resb 1024
-ms_x         resw 1
-ms_y         resw 1
-ms_btn       resb 1
-ms_idx       resb 1
-ms_ok        resb 1
-ms_pkt       resb 3
 devpos       resw 1
 devbuf       resb 256
 dlx_lvl      resb 1
