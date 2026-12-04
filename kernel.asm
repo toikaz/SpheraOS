@@ -1149,6 +1149,9 @@ shell:
     call ShellBuiltin
     jnc shell
     mov si, cmdbuf
+    call TryBinPath
+    jnc shell
+    mov si, cmdbuf
     call RunSession
     jmp shell
 
@@ -10158,6 +10161,100 @@ dv_kb        db " KB", 10, 0
 dv_timer     db "name: system timer", 10, "source: BIOS int 1Ah", 10, "rate: 18.2 Hz", 10, 0
 dv_cpu       db "name: CPU", 10, "arch: x86, 16-bit real mode", 10, 0
 
+; ============================================================
+; PATH: a program in /BIN runs by its bare name (e.g. "hello")
+; ============================================================
+EnsureBin:                      ; creates /BIN if missing (every boot)
+    mov si, lp_bindir
+    mov di, fn83
+    call GetPath
+    jc .r
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jnc .r
+    mov si, lp_mkbin
+    mov di, cmdbuf
+    call CopyStr
+    mov si, cmdbuf
+    call ShellBuiltin
+.r:
+    ret
+
+TryBinPath:                     ; SI = command line -> CF=0 if /BIN/<word>[.BIN] exists and was run
+    mov di, binpath
+    mov bx, si                  ; keep the start of the command word
+    mov si, lp_binpre           ; "/BIN/"
+.pre:
+    lodsb
+    test al, al
+    jz .name
+    stosb
+    jmp .pre
+.name:
+    mov si, bx
+    xor cx, cx                  ; characters copied
+    xor dx, dx                  ; 1 when the word already has an extension
+.w:
+    mov al, [si]
+    test al, al
+    jz .wend
+    cmp al, ' '
+    je .wend
+    cmp al, '/'
+    je .fail
+    cmp al, '\'
+    je .fail
+    cmp cx, 12
+    jae .fail
+    cmp al, '.'
+    jne .c
+    mov dx, 1
+.c:
+    call UpCase
+    stosb
+    inc si
+    inc cx
+    jmp .w
+.wend:
+    test cx, cx
+    jz .fail
+    test dx, dx
+    jnz .term
+    mov si, lp_binext           ; no extension given: add ".BIN"
+.ext:
+    lodsb
+    stosb
+    test al, al
+    jnz .ext
+    jmp .look
+.term:
+    mov byte [di], 0
+.look:
+    mov si, binpath
+    mov di, fn83
+    call GetPath
+    jc .fail
+    mov [dir_want], ax
+    mov si, fn83
+    call FindEntry
+    jc .fail
+    mov si, binpath
+    call cmd_run
+    clc
+    ret
+.fail:
+    stc
+    ret
+
+; ------------------------------------------------------------
+; Data for PATH
+; ------------------------------------------------------------
+lp_bindir    db "/BIN", 0
+lp_mkbin     db "mkdir /BIN", 0
+lp_binpre    db "/BIN/", 0
+lp_binext    db ".BIN", 0
+
 ; ------------------------------------------------------------
 ; Boot sequence
 ; ------------------------------------------------------------
@@ -10239,6 +10336,7 @@ boot_main:
     call DLog
     call DbgFs
     call WriteDevices
+    call EnsureBin
     call KlogBegin
     mov si, kl_fs
     call Print
@@ -10619,3 +10717,4 @@ devbuf       resb 256
 dlx_lvl      resb 1
 dlx_tag      resw 1
 dlx_msg      resw 1
+binpath      resb 24
