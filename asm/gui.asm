@@ -108,6 +108,8 @@ start:
     call choose_bounce
     call mount
     call load_cfg
+    call mouse_probe            ; PS/2 mouse present?
+    call load_wall              ; WALL.DAT or a plain canvas
 
     cli                         ; hook INT 60h (GUI program API)
     mov ax, [gs:API_VEC*4]
@@ -118,6 +120,7 @@ start:
     mov [gs:API_VEC*4+2], cs
     sti
 
+    call choose_input           ; text menu: mouse or keyboard
     mov ax, 0x0013              ; 320x200, 256 colors
     int 0x10
     xor ax, ax
@@ -133,6 +136,24 @@ start:
     call redraw
 
 main_loop:
+    cmp byte [use_mouse], 0
+    je .nm
+    call mouse_poll
+    cmp byte [paint_on], 0
+    je .click
+    cmp byte [mouse_prev], 0
+    je .pclr
+    call paint_at_mouse
+.pclr:
+    mov byte [mouse_click], 0
+    jmp .nm
+.click:
+    call mouse_drag
+    cmp byte [mouse_click], 0
+    je .nm
+    mov byte [mouse_click], 0
+    call mouse_focus
+.nm:
     mov ah, 0x01
     int 0x16
     jnz .key
@@ -270,6 +291,12 @@ handle_key:                     ; AH = scan code, AL = ascii
     mov dl, [quit_warn]
     mov [warn_prev], dl
     mov byte [quit_warn], 0
+    cmp ah, 0x43                ; F9 = paint the wallpaper (on / off)
+    jne .pf9
+    jmp paint_toggle
+.pf9:
+    cmp byte [paint_on], 0
+    jne near paint_key
     cmp byte [wmode], 0
     jne near wmode_key
     cmp ah, 0x01                ; Esc
@@ -443,6 +470,10 @@ set_key:                        ; Setup window: SI = window
     sub byte [cfg+bx], 16
     ret
 .f:
+    cmp al, 'p'                 ; P = paint the wallpaper
+    jne .fp
+    jmp paint_toggle
+.fp:
     cmp ah, 0x1C
     je .save
     cmp al, 's'
@@ -785,13 +816,9 @@ redraw:
     mov es, ax
     mov word [clip_r], 320
     mov word [clip_b], 200
-
-    mov al, [cfg]               ; wallpaper
-    xor bx, bx
-    xor cx, cx
-    mov dx, 320
-    mov si, TASKBAR_Y
-    call fill_rect
+    cmp byte [paint_on], 0
+    jne paint_frame
+    call draw_wall              ; the painted wallpaper
 
     mov si, s_brand
     mov bx, 4
@@ -842,6 +869,7 @@ redraw:
     call draw_window
 .tb:
     call draw_taskbar
+    call draw_cursor            ; mouse pointer
     call blit
     ret
 
@@ -3801,6 +3829,9 @@ bb_cand:
 app_cand:
     dw 0x6000, 0x5000, 0x4000, 0x3000, 0
 
+%include "mouse.inc"
+%include "paint.inc"
+
 ; ============================================================
 ;  Strings
 ; ============================================================
@@ -3834,7 +3865,7 @@ s_ln      db "  Ln ", 0
 s_col     db " Col ", 0
 s_keys    db "  ^S save ^N new", 0
 s_set1    db "Arrows, PgUp/PgDn = change", 0
-s_set2    db "S / Enter = save settings", 0
+s_set2    db "S/Enter save  P paint wall", 0
 l_wall    db "Wallpaper", 0
 l_title   db "Title bar", 0
 l_task    db "Taskbar", 0
