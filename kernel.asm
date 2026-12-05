@@ -1387,6 +1387,7 @@ HexDump:                        ; [hd_seg]:SI, CX bytes (mult of 16)
     ret
 
 cmd_run:
+    mov [run_line], si
     mov di, fn83
     call GetPath
     jc near path_fail
@@ -1402,6 +1403,11 @@ cmd_run:
     mov word [xfer_max], 0xF000
     call LoadFile
     jc near disk_err
+    cmp byte [bin_keep], 0
+    jne .keepline
+    mov si, [run_line]
+    call SetBinLine
+.keepline:
     push es
     mov ax, SCRATCH
     mov ds, ax
@@ -5543,7 +5549,7 @@ cmd_table:
     dw n_uname, cmd_uname
     dw n_hostname, cmd_hostname
     dw n_id, cmd_id
-    dw n_bootlog, cmd_bootlog
+    dw n_bootlog, cmd_dmesg
     dw n_lsdev, cmd_lsdev
     dw 0
 
@@ -5720,22 +5726,23 @@ msg_ed_saved db "File saved.", 0
 msg_ed_fail db "SAVE FAILED!", 0
 msg_ed_ask  db "Unsaved changes. Save before exit? (y = save, n = discard, other = back)", 0
 
-msg_help    db "SpheraOS commands:", 10
-            db " files : ls cat cp mv rm touch edit hd run   dirs: cd pwd mkdir rmdir", 10
+msg_help    db "SpheraOS 5.5 commands. Every command is also a program in /BIN (try: ls /BIN)", 10
+            db " files : ls dir cat type head tail wc stat touch edit pulsar hd", 10
+            db " copy  : cp copy mv ren rm del run", 10
+            db " dirs  : cd pwd mkdir rmdir", 10
             db " tasks : plb FILE [&]   ps   kill N   killall   fg N", 10
-            db " disk  : df disk disks drive a|b|c format [-all] fsck [-f] sec N", 10
-            db " system: mem uptime time date ver sysfetch clear echo dmesg", 10
-            db " users : whoami su logout  (config: /SYS/USERS.CFG, root only)", 10
-            db " text  : head tail wc stat   info: uname hostname id", 10
-            db " ls    : -a (all)  -l (long)  -1 (one per line)", 10
-            db " apps  : run /GUI.BIN (desktop)  run /GAMES/SNAKE.BIN  run /GAMES/DOOMISH.BIN", 10
-            db "         reboot poweroff", 10
+            db " disk  : df disk disks drive format [-all] fsck [-f] sec N", 10
+            db " system: mem uptime time date ver sysfetch neofetch clear echo", 10
+            db "         dmesg bootlog lsdev", 10
+            db " users : whoami id su logout", 10
+            db " info  : uname hostname", 10
+            db " power : reboot poweroff shutdown", 10
+            db " help  : help plb  (the PLB language reference)", 10
             db 10
             db "Plumbum is also a language: type statements right here:", 10
             db "   x = 6 * 7        print x        for i = 1 to 3", 10
             db "Scripts are .plb files: edit hello.plb, then plb hello.plb", 10
-            db "Add '&' to run a script in the background.", 10
-            db "'help plb' shows the language reference.", 10, 0
+            db "Add '&' to run a script in the background.", 10, 0
 
 msg_plbhelp db "Plumbum (PLB) language", 10
             db " x = 5   s$ = ", '"hi"', "   x += 1      ints and strings (name$)", 10
@@ -5791,11 +5798,11 @@ PutC:                           ; AL = char
     mov es, bx
     cmp byte [log_on], 0
     je .nolog
-    mov bx, [log_len]
-    cmp bx, 2040
+    mov bx, [dlog_len]
+    cmp bx, 3068
     jae .nolog
-    mov [klog+bx], al
-    inc word [log_len]
+    mov [dlog+bx], al
+    inc word [dlog_len]
 .nolog:
     cmp al, 0x0A
     je .lf
@@ -5998,12 +6005,12 @@ KlogEnd:
     ret
 
 cmd_dmesg:
-    mov cx, [log_len]
+    mov cx, [dlog_len]
     xor bx, bx
 .l:
     test cx, cx
     jz .d
-    mov al, [klog+bx]
+    mov al, [dlog+bx]
     call PutC
     inc bx
     dec cx
@@ -8213,7 +8220,7 @@ n_pwd       db "pwd", 0
 ;  /SYS/USERS.CFG    user:password:role:run-globs:hidden-globs
 ; ============================================================
 CFGMAX      equ 0x3000
-API_MAX     equ 16
+API_MAX     equ 17
 ST_GUI      equ 4
 
 CopyN:                          ; DS:SI -> DS:DI, at most CX chars, NUL-terminated
@@ -8257,7 +8264,7 @@ KlogNum:                        ; SI = label, AX = number
 DPutC:                          ; AL -> dlog (all regs preserved)
     pusha
     mov bx, [dlog_len]
-    cmp bx, 1020
+    cmp bx, 3068
     jae .x
     mov [dlog+bx], al
     inc word [dlog_len]
@@ -9506,6 +9513,7 @@ api_table:
     dw api_bad, api_print, api_putc, api_readline, api_getkey, api_wfile
     dw api_rfile, api_color, api_mkdir, api_exec, api_exists, api_ticks
     dw api_alloc, api_free, api_list, api_cls
+    dw api_cmdline
 
 ; ============================================================
 ; CPU exceptions -> kernel panic.
@@ -9959,6 +9967,10 @@ TryBinPath:                     ; SI = command line -> CF=0 if /BIN/<word>[.BIN]
 .term:
     mov byte [di], 0
 .look:
+    mov si, cmdbuf
+    mov di, bin_line
+    call CopyStr
+    mov byte [bin_keep], 1
     mov si, binpath
     mov di, fn83
     call GetPath
@@ -9969,6 +9981,7 @@ TryBinPath:                     ; SI = command line -> CF=0 if /BIN/<word>[.BIN]
     jc .fail
     mov si, binpath
     call cmd_run
+    mov byte [bin_keep], 0
     clc
     ret
 .fail:
@@ -9982,6 +9995,419 @@ lp_bindir    db "/BIN", 0
 lp_mkbin     db "mkdir /BIN", 0
 lp_binpre    db "/BIN/", 0
 lp_binext    db ".BIN", 0
+lh_floppy    db "floppy drives=", 0
+lh_serial    db "serial ports=", 0
+lh_parallel  db "parallel ports=", 0
+lh_fpu       db "math coprocessor (1=yes)=", 0
+lh_vidfield  db "equipment video field (0=EGA+ 1=CGA40 2=CGA80 3=mono)=", 0
+lh_cpu8      db "cpu: 8086/8088/186 class (FLAGS bits 12-15 forced high)", 0
+lh_cpu2      db "cpu: 286 or newer", 0
+lh_ext       db "extended memory above 1 MB, KB=", 0
+lh_noext     db "extended memory: not reported by BIOS", 0
+lh_hdcount   db "hard disks reported by BIOS=", 0
+lh_nohd      db "hard disks: none reported by BIOS", 0
+lh_vbios     db "video bios BX=", 0
+lh_rtc       db "rtc date/time (BCD) ", 0
+lh_nortc     db "rtc: not available", 0
+lh_bdate     db "bios date ", 0
+lh_slot      db "pci slot=", 0
+lh_vendor    db " vendor=", 0
+lh_device    db " device=", 0
+lh_class     db " class=", 0
+lh_nopci     db "pci: no PCI BIOS on this machine", 0
+
+; ============================================================
+; Hardware log: extra facts written to the one kernel log (dlog)
+; ============================================================
+DLNib:
+    add al, '0'
+    cmp al, '9'
+    jbe .o
+    add al, 7
+.o:
+    call DPutC
+    ret
+
+DLHexB:                         ; AL -> two hex digits in the log
+    push ax
+    shr al, 4
+    call DLNib
+    pop ax
+    and al, 0x0F
+    call DLNib
+    ret
+
+DLHexW:                         ; AX -> four hex digits in the log
+    push ax
+    mov al, ah
+    call DLHexB
+    pop ax
+    call DLHexB
+    ret
+
+DbgHw2:                         ; more BIOS / CPU / PCI facts -> log
+    mov di, tg_dev
+    int 0x11
+    mov [hw_eq], ax
+    ; floppy drives (bit 0 = installed, bits 7-6 = count-1)
+    test ax, 1
+    jz .nofl
+    mov bx, ax
+    shr bx, 6
+    and bx, 3
+    inc bx
+    mov ax, bx
+    jmp .fl
+.nofl:
+    xor ax, ax
+.fl:
+    mov si, lh_floppy
+    call DLogNum
+    mov ax, [hw_eq]
+    shr ax, 9
+    and ax, 7
+    mov si, lh_serial
+    call DLogNum
+    mov ax, [hw_eq]
+    shr ax, 14
+    and ax, 3
+    mov si, lh_parallel
+    call DLogNum
+    mov ax, [hw_eq]
+    shr ax, 1
+    and ax, 1
+    mov si, lh_fpu
+    call DLogNum
+    mov ax, [hw_eq]
+    shr ax, 4
+    and ax, 3
+    mov si, lh_vidfield
+    call DLogNum
+    ; CPU class: on an 8086/186 FLAGS bits 12-15 always read 1
+    pushf
+    pop ax
+    and ax, 0x0FFF
+    push ax
+    popf
+    pushf
+    pop ax
+    and ax, 0xF000
+    mov si, lh_cpu2
+    cmp ax, 0xF000
+    jne .cpu
+    mov si, lh_cpu8
+.cpu:
+    call DLog
+    ; extended memory above 1 MB (AT and newer)
+    mov ah, 0x88
+    int 0x15
+    jc .noext
+    mov si, lh_ext
+    call DLogNum
+    jmp .hd
+.noext:
+    mov di, tg_dev
+    mov si, lh_noext
+    call DLog
+.hd:
+    ; hard disks reported by the BIOS
+    push es
+    mov ah, 0x08
+    mov dl, 0x80
+    int 0x13
+    pop es
+    jc .nohd
+    movzx ax, dl
+    mov si, lh_hdcount
+    mov di, tg_dev
+    call DLogNum
+    jmp .vid
+.nohd:
+    mov di, tg_dev
+    mov si, lh_nohd
+    call DLog
+.vid:
+    ; video BIOS: BH = 0 colour / 1 mono, BL = memory code
+    mov ah, 0x12
+    mov bl, 0x10
+    int 0x10
+    mov di, tg_video
+    mov ax, bx
+    mov si, lh_vbios
+    call DLogNum
+    ; real-time clock date and time (BCD)
+    mov ah, 0x04
+    int 0x1A
+    jc .nortc
+    mov [hw_buf], ch
+    mov [hw_buf+1], cl
+    mov [hw_buf+2], dh
+    mov [hw_buf+3], dl
+    mov ah, 0x02
+    int 0x1A
+    mov [hw_buf+4], ch
+    mov [hw_buf+5], cl
+    mov [hw_buf+6], dh
+    mov di, tg_dev
+    call DLogHead
+    mov si, lh_rtc
+    call DAppend
+    mov al, [hw_buf]
+    call DLHexB
+    mov al, [hw_buf+1]
+    call DLHexB
+    mov al, '-'
+    call DPutC
+    mov al, [hw_buf+2]
+    call DLHexB
+    mov al, '-'
+    call DPutC
+    mov al, [hw_buf+3]
+    call DLHexB
+    mov al, ' '
+    call DPutC
+    mov al, [hw_buf+4]
+    call DLHexB
+    mov al, ':'
+    call DPutC
+    mov al, [hw_buf+5]
+    call DLHexB
+    mov al, ':'
+    call DPutC
+    mov al, [hw_buf+6]
+    call DLHexB
+    mov al, 10
+    call DPutC
+    jmp .bdate
+.nortc:
+    mov di, tg_dev
+    mov si, lh_nortc
+    call DLog
+.bdate:
+    ; BIOS date string at F000:FFF5 ("MM/DD/YY")
+    push ds
+    mov ax, 0xF000
+    mov ds, ax
+    mov si, 0xFFF5
+    push cs
+    pop es
+    mov di, hw_buf
+    mov cx, 8
+    rep movsb
+    pop ds
+    mov byte [hw_buf+8], 0
+    mov di, tg_dev
+    call DLogHead
+    mov si, lh_bdate
+    call DAppend
+    mov si, hw_buf
+    call DAppend
+    mov al, 10
+    call DPutC
+    call DbgPci
+    ret
+
+DbgPci:                         ; PCI bus 0 through the BIOS (int 1Ah AX=B1xx)
+    mov ax, 0xB101
+    int 0x1A
+    jc .none
+    cmp edx, 0x20494350         ; "PCI "
+    jne .none
+    mov byte [hw_slot], 0
+.l:
+    mov al, [hw_slot]
+    xor ah, ah
+    shl ax, 3                   ; devfn = slot*8, function 0, bus 0
+    mov bx, ax
+    mov ax, 0xB102
+    mov di, 0                   ; vendor / device register
+    int 0x1A
+    jc .next
+    cmp cx, 0xFFFF
+    je .next
+    mov [hw_vd], ecx
+    mov al, [hw_slot]
+    xor ah, ah
+    shl ax, 3
+    mov bx, ax
+    mov ax, 0xB102
+    mov di, 8                   ; class register
+    int 0x1A
+    jc .nocl
+    shr ecx, 24
+    mov [hw_class], cl
+    jmp .log
+.nocl:
+    mov byte [hw_class], 0xFF
+.log:
+    mov di, tg_dev
+    call DLogHead
+    mov si, lh_slot
+    call DAppend
+    mov al, [hw_slot]
+    call DLHexB
+    mov si, lh_vendor
+    call DAppend
+    mov ax, [hw_vd]
+    call DLHexW
+    mov si, lh_device
+    call DAppend
+    mov ax, [hw_vd+2]
+    call DLHexW
+    mov si, lh_class
+    call DAppend
+    mov al, [hw_class]
+    call DLHexB
+    mov al, 10
+    call DPutC
+.next:
+    inc byte [hw_slot]
+    cmp byte [hw_slot], 32
+    jb .l
+    jmp .done
+.none:
+    mov di, tg_dev
+    mov si, lh_nopci
+    call DLog
+.done:
+    ret
+
+; ============================================================
+; /BIN: every builtin command gets a program file there.
+; Each file is the same tiny stub: it asks the kernel for its command line
+; (int 80h AH=10h) and runs that command through the kernel (int 80h AH=09h).
+; ============================================================
+stub_bin:
+    db 0xB8, 0x00, 0x10         ; mov ax, 1000h   (API: get command line)
+    db 0xBF, 0x14, 0x00         ; mov di, buf
+    db 0xB9, 0x7F, 0x00         ; mov cx, 127
+    db 0xCD, 0x80               ; int 80h
+    db 0xBE, 0x14, 0x00         ; mov si, buf
+    db 0xB8, 0x00, 0x09         ; mov ax, 0900h  (API: exec command)
+    db 0xCD, 0x80               ; int 80h
+    db 0xCB                     ; retf
+    times 128 db 0              ; buf
+stub_end:
+stub_len equ stub_end - stub_bin
+
+SetBinLine:                     ; DS:SI = "/BIN/NAME.BIN args" -> bin_line = "NAME args"
+    push ax
+    push cx
+    push si
+    push di
+    mov di, bin_line
+    mov byte [di], 0
+    mov bx, lp_binpre           ; 16-bit addressing has no [reg+reg] with CX, so walk with BX
+    mov cx, 5
+.pre:
+    mov al, [si]
+    call UpCase
+    cmp al, [bx]
+    jne .out
+    inc si
+    inc bx
+    loop .pre
+.name:
+    mov al, [si]
+    test al, al
+    jz .done
+    cmp al, '.'
+    je .skipext
+    cmp al, ' '
+    je .args
+    mov [di], al
+    inc di
+    inc si
+    jmp .name
+.skipext:
+    inc si
+    mov al, [si]
+    test al, al
+    jz .done
+    cmp al, ' '
+    jne .skipext
+.args:
+    mov al, [si]
+    mov [di], al
+    test al, al
+    jz .done
+    inc si
+    inc di
+    jmp .args
+.done:
+    mov byte [di], 0
+.out:
+    pop di
+    pop si
+    pop cx
+    pop ax
+    ret
+
+MakeBinStubs:                   ; creates /BIN/<CMD>.BIN for every command missing there
+    mov si, lp_bindir
+    mov di, fn83
+    call GetPath                ; AX = parent of /BIN, fn83 = "BIN"
+    jc .r
+    mov [dir_want], ax
+    call LoadRoot
+    jc .r
+    mov si, fn83
+    call FindEntry
+    jc .r
+    mov ax, [di+26]
+    mov [bin_clu], ax
+    mov bx, cmd_table
+.l:
+    mov si, [bx]
+    test si, si
+    jz .r
+    push bx
+    mov di, stubname
+    call To83
+    mov byte [stubname+8], 'B'
+    mov byte [stubname+9], 'I'
+    mov byte [stubname+10], 'N'
+    mov ax, [bin_clu]
+    mov [dir_want], ax
+    call LoadRoot
+    jc .skip
+    mov si, stubname
+    call FindEntry
+    jnc .skip
+    mov ax, KSEG
+    mov [xfer_seg], ax
+    mov word [xfer_off], stub_bin
+    mov dx, stub_len
+    mov si, stubname
+    call SaveFile
+.skip:
+    pop bx
+    add bx, 4
+    jmp .l
+.r:
+    ret
+
+api_cmdline:                    ; int 80h AH=10h: ES:DI buffer, CX max -> CX = length
+    mov es, [api_es]
+    mov di, [api_di]
+    mov cx, [api_cx]
+    mov si, bin_line
+    xor dx, dx
+.l:
+    cmp dx, cx
+    jae .z
+    mov al, [si]
+    test al, al
+    jz .z
+    mov [es:di], al
+    inc si
+    inc di
+    inc dx
+    jmp .l
+.z:
+    mov byte [es:di], 0
+    mov [api_rcx], dx
+    ret
 
 ; ------------------------------------------------------------
 ; Boot sequence
@@ -10045,6 +10471,7 @@ boot_main:
     call PrintHexB
     call KlogEnd
     call DbgHw
+    call DbgHw2
     movzx ax, byte [bdrive]
     mov di, tg_dev
     mov si, lg_bdrv
@@ -10064,6 +10491,7 @@ boot_main:
     call DbgFs
     call WriteDevices
     call EnsureBin
+    call MakeBinStubs
     call KlogBegin
     mov si, kl_fs
     call Print
@@ -10430,12 +10858,21 @@ absolute 0xB000
 dirbuf      resb 7168
 fatbuf      resb 4608
 secbuf      resb 512
-klog        resb 2048
 fsck_map    resb 512
-dlog        resb 1024
+dlog        resb 3072
 devpos       resw 1
 devbuf       resb 256
 dlx_lvl      resb 1
 dlx_tag      resw 1
 dlx_msg      resw 1
 binpath      resb 24
+bin_line     resb 128
+bin_keep     resb 1
+run_line     resw 1
+stubname     resb 12
+bin_clu      resw 1
+hw_slot      resb 1
+hw_class     resb 1
+hw_vd        resd 1
+hw_eq        resw 1
+hw_buf       resb 16
