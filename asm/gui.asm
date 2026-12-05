@@ -108,8 +108,6 @@ start:
     call choose_bounce
     call mount
     call load_cfg
-    call mouse_probe            ; PS/2 mouse present?
-    call load_wall              ; WALL.DAT or a plain canvas
 
     cli                         ; hook INT 60h (GUI program API)
     mov ax, [gs:API_VEC*4]
@@ -120,7 +118,6 @@ start:
     mov [gs:API_VEC*4+2], cs
     sti
 
-    call choose_input           ; text menu: mouse or keyboard
     mov ax, 0x0013              ; 320x200, 256 colors
     int 0x10
     xor ax, ax
@@ -136,24 +133,6 @@ start:
     call redraw
 
 main_loop:
-    cmp byte [use_mouse], 0
-    je .nm
-    call mouse_poll
-    cmp byte [paint_on], 0
-    je .click
-    cmp byte [mouse_prev], 0
-    je .pclr
-    call paint_at_mouse
-.pclr:
-    mov byte [mouse_click], 0
-    jmp .nm
-.click:
-    call mouse_drag
-    cmp byte [mouse_click], 0
-    je .nm
-    mov byte [mouse_click], 0
-    call mouse_focus
-.nm:
     mov ah, 0x01
     int 0x16
     jnz .key
@@ -291,12 +270,6 @@ handle_key:                     ; AH = scan code, AL = ascii
     mov dl, [quit_warn]
     mov [warn_prev], dl
     mov byte [quit_warn], 0
-    cmp ah, 0x43                ; F9 = paint the wallpaper (on / off)
-    jne .pf9
-    jmp paint_toggle
-.pf9:
-    cmp byte [paint_on], 0
-    jne near paint_key
     cmp byte [wmode], 0
     jne near wmode_key
     cmp ah, 0x01                ; Esc
@@ -400,59 +373,6 @@ handle_key:                     ; AH = scan code, AL = ascii
 .go:
     jmp exit_gui
 
-run_plb_sel:                    ; Space on a .PLB file: run it in the text console
-    mov si, [focus]
-    mov ax, [si+W_SEL]
-    call find_entry              ; DI = entry
-    jc .r
-    test byte [di+11], 0x10      ; a folder: nothing to run
-    jnz .r
-    cmp byte [di+8], 'P'
-    jne .r
-    cmp byte [di+9], 'L'
-    jne .r
-    cmp byte [di+10], 'B'
-    jne .r
-    mov [pl_ent], di
-    mov si, plb_head
-    mov di, plb_cmd
-    call app_str                 ; "plb "
-    mov si, path_buf+5           ; folder part, e.g. "/SYS" (empty in the root)
-    call app_str
-    mov byte [di], '/'
-    inc di
-    mov si, [pl_ent]
-    call app_name11              ; NAME.PLB
-    mov byte [di], 0
-    call run_console
-.r:
-    ret
-
-run_console:                    ; run plb_cmd in the kernel console, then back to the GUI
-    mov ax, 0x0003
-    int 0x10
-    mov si, plb_cmd
-    push cs
-    pop ds
-    mov ah, 0x09                ; int 80h AH=09: exec command DS:SI
-    int 0x80
-    mov si, s_plbdone
-.p:
-    lodsb
-    test al, al
-    jz .k
-    mov ah, 0x0E
-    mov bx, 0x0007
-    int 0x10
-    jmp .p
-.k:
-    xor ah, ah
-    int 0x16                    ; wait for a key
-    mov ax, 0x0013              ; back to the GUI's graphics mode
-    int 0x10
-    mov byte [dirty], 1
-    ret
-
 files_key:
     cmp ah, 0x48                ; Up
     je .up
@@ -462,8 +382,6 @@ files_key:
     je near open_sel
     cmp ah, 0x0E                ; Backspace: one folder up
     je .bkup
-    cmp ah, 0x39                ; Space: run a .PLB script
-    je near run_plb_sel
     ret
 .up:
     mov si, [focus]
@@ -525,10 +443,6 @@ set_key:                        ; Setup window: SI = window
     sub byte [cfg+bx], 16
     ret
 .f:
-    cmp al, 'p'                 ; P = paint the wallpaper
-    jne .fp
-    jmp paint_toggle
-.fp:
     cmp ah, 0x1C
     je .save
     cmp al, 's'
@@ -871,9 +785,13 @@ redraw:
     mov es, ax
     mov word [clip_r], 320
     mov word [clip_b], 200
-    cmp byte [paint_on], 0
-    jne paint_frame
-    call draw_wall              ; the painted wallpaper
+
+    mov al, [cfg]               ; wallpaper
+    xor bx, bx
+    xor cx, cx
+    mov dx, 320
+    mov si, TASKBAR_Y
+    call fill_rect
 
     mov si, s_brand
     mov bx, 4
@@ -924,7 +842,6 @@ redraw:
     call draw_window
 .tb:
     call draw_taskbar
-    call draw_cursor            ; mouse pointer
     call blit
     ret
 
@@ -3884,9 +3801,6 @@ bb_cand:
 app_cand:
     dw 0x6000, 0x5000, 0x4000, 0x3000, 0
 
-%include "mouse.inc"
-%include "paint.inc"
-
 ; ============================================================
 ;  Strings
 ; ============================================================
@@ -3920,7 +3834,7 @@ s_ln      db "  Ln ", 0
 s_col     db " Col ", 0
 s_keys    db "  ^S save ^N new", 0
 s_set1    db "Arrows, PgUp/PgDn = change", 0
-s_set2    db "S/Enter save  P paint wall", 0
+s_set2    db "S / Enter = save settings", 0
 l_wall    db "Wallpaper", 0
 l_title   db "Title bar", 0
 l_task    db "Taskbar", 0
@@ -3944,10 +3858,6 @@ fd_secs    dw 0
 fd_lba     dw 0
 path_buf   db "Files", 0
            times 58 db 0
-s_plbdone db 13,10,"-- press a key to return to SpheraOS GUI --",13,10,0
-plb_head  db "plb ",0
-pl_ent    dw 0
-plb_cmd   times 96 db 0
 s_dirtag   db "<DIR>", 0
 font5x7:
     db 0x00,0x00,0x00,0x00,0x00 ; space
