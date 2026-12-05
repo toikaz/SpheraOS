@@ -400,6 +400,59 @@ handle_key:                     ; AH = scan code, AL = ascii
 .go:
     jmp exit_gui
 
+run_plb_sel:                    ; Space on a .PLB file: run it in the text console
+    mov si, [focus]
+    mov ax, [si+W_SEL]
+    call find_entry              ; DI = entry
+    jc .r
+    test byte [di+11], 0x10      ; a folder: nothing to run
+    jnz .r
+    cmp byte [di+8], 'P'
+    jne .r
+    cmp byte [di+9], 'L'
+    jne .r
+    cmp byte [di+10], 'B'
+    jne .r
+    mov [pl_ent], di
+    mov si, plb_head
+    mov di, plb_cmd
+    call app_str                 ; "plb "
+    mov si, path_buf+5           ; folder part, e.g. "/SYS" (empty in the root)
+    call app_str
+    mov byte [di], '/'
+    inc di
+    mov si, [pl_ent]
+    call app_name11              ; NAME.PLB
+    mov byte [di], 0
+    call run_console
+.r:
+    ret
+
+run_console:                    ; run plb_cmd in the kernel console, then back to the GUI
+    mov ax, 0x0003
+    int 0x10
+    mov si, plb_cmd
+    push cs
+    pop ds
+    mov ah, 0x09                ; int 80h AH=09: exec command DS:SI
+    int 0x80
+    mov si, s_plbdone
+.p:
+    lodsb
+    test al, al
+    jz .k
+    mov ah, 0x0E
+    mov bx, 0x0007
+    int 0x10
+    jmp .p
+.k:
+    xor ah, ah
+    int 0x16                    ; wait for a key
+    mov ax, 0x0013              ; back to the GUI's graphics mode
+    int 0x10
+    mov byte [dirty], 1
+    ret
+
 files_key:
     cmp ah, 0x48                ; Up
     je .up
@@ -409,6 +462,8 @@ files_key:
     je near open_sel
     cmp ah, 0x0E                ; Backspace: one folder up
     je .bkup
+    cmp ah, 0x39                ; Space: run a .PLB script
+    je near run_plb_sel
     ret
 .up:
     mov si, [focus]
@@ -3889,6 +3944,10 @@ fd_secs    dw 0
 fd_lba     dw 0
 path_buf   db "Files", 0
            times 58 db 0
+s_plbdone db 13,10,"-- press a key to return to SpheraOS GUI --",13,10,0
+plb_head  db "plb ",0
+pl_ent    dw 0
+plb_cmd   times 96 db 0
 s_dirtag   db "<DIR>", 0
 font5x7:
     db 0x00,0x00,0x00,0x00,0x00 ; space
