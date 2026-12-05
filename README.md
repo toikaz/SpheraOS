@@ -29,7 +29,8 @@
 ## Скриншоты
 
 * Командная оболочка Plumbum и `sysfetch`
-<img width="1280" height="720" alt="image" src="https://github.com/user-attachments/assets/7751e7ab-67ae-415f-b467-c616cfef73fe" />
+<img width="2560" height="1440" alt="image" src="https://github.com/user-attachments/assets/b1822f98-129a-4035-9319-ecdf797b516b" />
+
 
 * Рабочий стол SpheraOS GUI с файловым менеджером, диспетчером задач и запущенными играми
 <img width="1280" height="720" alt="image" src="https://github.com/user-attachments/assets/707d2c2c-af07-441c-b148-94b16245c901" />
